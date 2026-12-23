@@ -1,0 +1,1013 @@
+-- CyberDeck HUD v3.0 - controller (ASCII only)
+-- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
+-- Tiles are highlighted (fill + border) by their load zone.
+-- v2.4: 500 ms tick, async results applied immediately on FinishAction (Kick),
+--       redraw only when something changed, ActionTimer pulse on zone change.
+
+local DEG = string.char(176)
+local ZCOL = {
+  {46,120,255},   -- 1 blue
+  {44,201,255},   -- 2 cyan
+  {55,224,58},    -- 3 green
+  {255,170,0},    -- 4 amber
+  {255,46,46},    -- 5 red
+}
+local COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
+local NEUTRAL_FILL = "13,19,26,236"
+local NEUTRAL_STROKE = "34,48,62,255"
+local T_LOAD = {20,45,70,90}
+local T_TEMP = {40,60,75,90}
+local T_PING = {20,50,100,150}
+
+-- geometry (must match CyberDeck.ini): square tiles 72x72, panel 320x462
+local TW, TH = 72, 72
+local BARW = 56
+
+local LETTERS = {"C","D","E","F","G","H","I","J","K","L","M","N","O","P","Q","R","S","T","U","V","W","X","Y","Z"}
+local MAXSLOTS = 8
+local SLOT_X0, SLOT_W, SLOT_GAP = 17, 286, 4
+
+-- tile grid geometry (must match CyberDeck.ini) for the zone-change pulse and hover hotspots
+local COLS = {10, 86, 162, 238}
+local ROWS = {36, 112, 188, 264}
+local TILE_POS = {
+  CPU = {1, 1}, FRQ = {2, 1}, CORES = {3, 1}, IO = {4, 1},
+  GPU = {1, 2}, GTMP = {2, 2}, GCLK = {3, 2}, GMEM = {4, 2},
+  FAN = {1, 3}, PWR = {2, 3}, RAM = {3, 3}, SWAP = {4, 3},
+  NDOWN = {1, 4}, NUP = {2, 4}, PING = {3, 4}, UP = {4, 4},
+}
+
+local CFG = {}
+local oc = {}
+local tick = 0
+local dirty = false
+local lastZone = {}
+local pendingPulse = nil
+local lastPulseTick = -100
+local smi = nil
+local lastRaw = nil
+local pwrAvg = nil
+local lastPwrRaw = nil
+-- Windows GPU counters fallback (Intel/AMD iGPU when nvidia-smi is absent)
+local winGpu = nil
+local winNaCount = 0
+local arc = nil
+local lastArcRaw = nil
+-- all timers are in 500 ms ticks (Update=500)
+local smiNextTick, smiEveryTicks, smiTries = 1, 6, 0      -- nvidia-smi query: 3 s
+local pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0     -- GPU power: 8 s
+local winNextTick, winEveryTicks, winTries = 1, 20, 0     -- WDDM fallback: 10 s
+local arcNextTick, arcEveryTicks, arcTries = 1, 6, 0      -- Intel Arc IGCL telemetry: 3 s
+local histNextTick = 1                                     -- history sample: 2 s
+
+local HIST_N = 14
+local HIST_H = 16
+-- hover tooltip: top process per resource (topproc.ps1)
+local HOVER_META = {
+  CPU  = { tag = "TOP CPU" },
+  GPU  = { tag = "TOP GPU LOAD" },
+  GMEM = { tag = "TOP GPU VRAM" },
+  RAM  = { tag = "TOP RAM" },
+  IO   = { tag = "TOP DISK IO" },
+  NET  = { tag = "TOP NET / TCP CONN" },
+}
+-- tile -> resource metric: adjacent tiles reuse the same top process
+local TILE_TOP = {
+  CPU = "CPU", FRQ = "CPU", CORES = "CPU",
+  GPU = "GPU", GTMP = "GPU", GCLK = "GPU", FAN = "GPU", PWR = "GPU",
+  GMEM = "GMEM",
+  RAM = "RAM", SWAP = "RAM",
+  IO = "IO",
+  NDOWN = "NET", NUP = "NET", PING = "NET",
+}
+local hoverId = nil
+local topData = {}
+local topRaw = nil
+local topBusy = false
+local topDone = false
+local topStartTick = -1000
+local topFetchedTick = -1000
+local lastWinRaw = nil
+local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
+local hist = {
+  CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
+  GPU = { buf = {}, meter = "hsGPU", val = "hvGPU" },
+  RAM = { buf = {}, meter = "hsRAM", val = "hvRAM" },
+  NET = { buf = {}, meter = "hsNET", val = "hvNET" },
+}
+
+local function trim(s)
+  if s == nil then return "" end
+  return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function clamp(x, a, b)
+  if x < a then return a elseif x > b then return b end
+  return x
+end
+
+local function f0(v) return string.format("%d", math.floor(v + 0.5)) end
+local function pad2(n) return string.format("%02d", n) end
+
+local function zoneOf(v, thr)
+  local n = 1
+  for i, t in ipairs(thr) do
+    if v >= t then n = i + 1 end
+  end
+  return n
+end
+
+-- Calm zones for "more is better" metrics (clocks): blue -> cyan -> green, never alarm colors.
+local function zoneCalm(pct)
+  if pct < 20 then return 1 end
+  if pct < 45 then return 2 end
+  return 3
+end
+
+local function setOpt(meter, opt, val)
+  local k = meter .. "." .. opt
+  if oc[k] == val then return end
+  oc[k] = val
+  dirty = true
+  SKIN:Bang("!SetOption", meter, opt, val)
+end
+
+-- Remember the zone of every tile; a change schedules a short ActionTimer pulse.
+local function checkZone(id, z)
+  local prev = lastZone[id]
+  lastZone[id] = z
+  if CFG.ZonePulse == 0 then return end
+  if prev ~= nil and prev ~= z and z > 0 and pendingPulse == nil then
+    pendingPulse = { id = id, zone = z }
+  end
+end
+
+-- Flashes the tile that just changed its zone (at most once per second).
+local function applyPulse()
+  if pendingPulse == nil then return end
+  if tick - lastPulseTick < 2 then return end  -- keep pendingPulse until next tick
+  local id, z = pendingPulse.id, pendingPulse.zone
+  local p = TILE_POS[id]
+  pendingPulse = nil
+  if not p then return end
+  lastPulseTick = tick
+  SKIN:Bang("!SetVariable", "PulseX", tostring(COLS[p[1]]))
+  SKIN:Bang("!SetVariable", "PulseY", tostring(ROWS[p[2]]))
+  SKIN:Bang("!SetVariable", "PulseCol", COL[z])
+  SKIN:Bang("!CommandMeasure", "mPulseAnim", "Execute 1")
+end
+
+local function num(name)
+  local m = SKIN:GetMeasure(name)
+  if not m then return nil end
+  local v = m:GetValue()
+  if type(v) ~= "number" then v = tonumber(v) end
+  return v
+end
+
+local function getVar(name, default)
+  local v = SKIN:GetVariable(name)
+  if v == nil then return default end
+  -- strip inline comments and surrounding spaces (defensive: comments belong on their own lines)
+  v = v:gsub(";.*$", "")
+  v = trim(v)
+  if v == "" then return default end
+  return v
+end
+
+local function getNumVar(name, default)
+  local n = tonumber(getVar(name, tostring(default)))
+  if n == nil then return default end
+  return n
+end
+
+-- Mix zone color into the dark tile base for a tinted "glass" fill.
+local function tint(n, t)
+  local c = ZCOL[n]
+  local r = math.floor(13 * (1 - t) + c[1] * t + 0.5)
+  local g = math.floor(19 * (1 - t) + c[2] * t + 0.5)
+  local b = math.floor(26 * (1 - t) + c[3] * t + 0.5)
+  return r .. "," .. g .. "," .. b .. ",236"
+end
+
+-- ---------------------------------------------------------------------------
+-- Tile helpers
+-- ---------------------------------------------------------------------------
+
+-- Standard tile: highlighted background + accent strip + bottom bar.
+-- zone == 0 / nil -> inactive: neutral dark tile, dim value, no bar.
+local function setTile(id, text, sub, pct, zone)
+  text = text or ""
+  sub = sub or ""
+  setOpt("v" .. id, "Text", text)
+  setOpt("s" .. id, "Text", sub)
+
+  local active = zone ~= nil and zone > 0
+  checkZone(id, active and zone or 0)
+  local col, fill, stroke, w
+  if active then
+    col = COL[zone]
+    -- same tint strength for every zone so all tiles look equally weighted;
+    -- red alarm is only slightly stronger, border a bit brighter
+    fill = tint(zone, zone == 5 and 0.24 or 0.16)
+    stroke = col .. (zone == 5 and ",255" or ",200")
+    w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
+    if w < 0 then w = 0 end
+  else
+    col = "70,90,105"
+    fill = NEUTRAL_FILL
+    stroke = NEUTRAL_STROKE
+    w = 0
+  end
+
+  setOpt("b" .. id, "Shape",
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
+    " | StrokeWidth 1 | Stroke Color " .. stroke)
+  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
+
+  local vcol = "235,243,250"
+  if not active then
+    vcol = "125,145,160"
+  elseif zone == 5 then
+    vcol = "255,190,190"
+  end
+  setOpt("v" .. id, "FontColor", vcol)
+  setOpt("s" .. id, "FontColor", active and "170,196,214" or "115,135,150")
+end
+
+local function updateCores()
+  local avg = clamp(num("mCPU") or 0, 0, 100)
+  local za = zoneOf(avg, T_LOAD)
+  checkZone("CORES", za)
+  setOpt("bCORES", "Shape",
+    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
+    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
+  setOpt("vCORES", "FontColor", "235,243,250")
+  for i = 0, 5 do
+    local v = clamp(num("mCPU" .. i) or 0, 0, 100)
+    local z = zoneOf(v, T_LOAD)
+    local h = math.floor(28 * v / 100 + 0.5)
+    if h < 1 then h = 1 end
+    setOpt("cFil" .. i, "Shape",
+      "Rectangle 0," .. (28 - h) .. ",8," .. h .. ",1 | Fill Color " .. COL[z])
+    setOpt("cVal" .. i, "Text", f0(v))
+    setOpt("cVal" .. i, "FontColor", COL[z])
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- nvidia-smi (RunCommand) parsing
+-- ---------------------------------------------------------------------------
+
+local function parseSmi(raw)
+  if raw == nil then return nil end
+  raw = raw:gsub("[\r\n]+", " ")
+  if trim(raw) == "" then return nil end
+  local f = {}
+  for part in (raw .. ","):gmatch("(.-),") do
+    f[#f + 1] = trim(part)
+  end
+  if #f < 10 then return nil end
+  local function n(s)
+    if s == nil or s == "" or s:sub(1, 1) == "[" then return nil end
+    return tonumber(s)
+  end
+  local name = f[1]:gsub("^NVIDIA%s+", ""):gsub("^GeForce%s+", "")
+  return {
+    name = name,
+    temp = n(f[2]),
+    util = n(f[3]),
+    memUsed = n(f[4]),
+    memTotal = n(f[5]),
+    clkCur = n(f[6]),
+    clkMax = n(f[7]),
+    pwr = n(f[8]),
+    pwrLimit = n(f[9]),
+    fan = n(f[10]),
+  }
+end
+
+-- Schedules nvidia-smi runs (async RunCommand) and parses whatever output has arrived.
+-- noSched == true is used by Kick() when a process just finished: parse/redraw now,
+-- but do not start new processes or advance timers.
+local function pollSmi(noSched)
+  local ms = SKIN:GetMeasure("mSmi")
+  if not ms then return end
+  if not noSched and tick >= smiNextTick then
+    smiNextTick = tick + smiEveryTicks
+    smiTries = smiTries + 1
+    SKIN:Bang("!CommandMeasure", "mSmi", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastRaw then
+    lastRaw = raw
+    if raw ~= "" then
+      local p = parseSmi(raw)
+      if p then
+        smi = p
+        smiEveryTicks = 6
+      else
+        smi = nil
+      end
+    end
+  end
+  if smi == nil and smiTries >= 4 then
+    smiEveryTicks = 120
+  end
+end
+
+-- GPU power: query API gives [N/A] on some cards (GTX 1050 Ti), but the detailed
+-- "-q -d POWER" output has "Power Samples ... Avg : 39.99 W". Runs every 8 s.
+local function parsePwrAvg(raw)
+  if raw == nil or raw == "" then return nil end
+  local v = raw:match("Power Samples.-Avg%s*:%s*([%d%.]+)")
+  return tonumber(v)
+end
+
+local function pollSmiPwr(noSched)
+  local ms = SKIN:GetMeasure("mSmiPwr")
+  if not ms then return end
+  if smi == nil then return end
+  if not noSched and tick >= pwrNextTick then
+    pwrNextTick = tick + pwrEveryTicks
+    pwrTries = pwrTries + 1
+    SKIN:Bang("!CommandMeasure", "mSmiPwr", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastPwrRaw then
+    lastPwrRaw = raw
+    if raw ~= "" then
+      local v = parsePwrAvg(raw)
+      if v then
+        pwrAvg = v
+        pwrEveryTicks = 16
+      else
+        pwrAvg = nil
+      end
+    end
+  end
+  if pwrAvg == nil and pwrTries >= 3 then
+    pwrEveryTicks = 120
+  end
+end
+
+-- Windows GPU counters fallback for Intel/AMD iGPU (used only when nvidia-smi gave nothing).
+-- mGpuWin runs @Resources\gpuwin.ps1, which sums GPU Engine utilization per engine type
+-- and returns the maximum (the same idea as Task Manager's GPU utilization).
+local function pollWinGpu(noSched)
+  local ms = SKIN:GetMeasure("mGpuWin")
+  if not ms then return end
+  if smi ~= nil then return end
+  if not noSched and tick >= winNextTick then
+    winNextTick = tick + winEveryTicks
+    winTries = winTries + 1
+    SKIN:Bang("!CommandMeasure", "mGpuWin", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastWinRaw then
+    lastWinRaw = raw
+    local s = trim(raw)
+    if s ~= "" then
+      local v = tonumber((s:gsub(",", ".")))
+      if v ~= nil then
+        winGpu = clamp(v, 0, 100)
+        winNaCount = 0
+        winEveryTicks = 20
+        winTries = 0
+      elseif s:upper() == "NA" then
+        -- transient failures are common while GPU counters reset; keep the last value
+        winNaCount = winNaCount + 1
+        if winNaCount >= 3 then winGpu = nil end
+      end
+    end
+  end
+  if winGpu == nil and winTries >= 3 then
+    winEveryTicks = 120
+  end
+end
+
+-- Intel Arc telemetry (IGCL helper @Resources\arcgpu.exe): temp|clkCur|clkMax|pwr|pwrLimit|fanPct|fanRpm
+local function parseArc(raw)
+  if raw == nil then return nil end
+  raw = raw:gsub("[\r\n]+", "")
+  if trim(raw) == "" then return nil end
+  local f = {}
+  for part in (raw .. "|"):gmatch("(.-)|") do f[#f + 1] = trim(part) end
+  if #f < 7 then return nil end
+  local function n(s)
+    if s == nil or s == "" then return nil end
+    return tonumber((s:gsub(",", ".")))
+  end
+  local t = {
+    temp = n(f[1]), clkCur = n(f[2]), clkMax = n(f[3]),
+    pwr = n(f[4]), pwrLimit = n(f[5]), fan = n(f[6]), fanRpm = n(f[7]),
+  }
+  if t.temp == nil and t.clkCur == nil and t.pwr == nil then return nil end
+  return t
+end
+
+local function pollArc(noSched)
+  local ms = SKIN:GetMeasure("mArcGpu")
+  if not ms then return end
+  if smi ~= nil then return end
+  if not noSched and tick >= arcNextTick then
+    arcNextTick = tick + arcEveryTicks
+    arcTries = arcTries + 1
+    SKIN:Bang("!CommandMeasure", "mArcGpu", "Run")
+  end
+  local raw = ms:GetStringValue() or ""
+  if raw ~= lastArcRaw then
+    lastArcRaw = raw
+    arc = parseArc(raw)
+    if arc ~= nil then arcEveryTicks = 6 end
+  end
+  if arc == nil and arcTries >= 3 then
+    arcEveryTicks = 60
+  end
+end
+-- Short adapter label from the registry DriverDesc (HKLM ...\0000\DriverDesc).
+local function gpuNameLabel()
+  local m = SKIN:GetMeasure("mGpuName")
+  local s = ""
+  if m then s = trim(m:GetStringValue() or "") end
+  s = s:gsub("%(R%)", ""):gsub("%(TM%)", ""):gsub("%s+", " ")
+  s = trim(s)
+  if s == "" then return "WINDOWS GPU" end
+  if s:match("Intel") then
+    local model = s:gsub("^Intel%s*", ""):gsub("^Graphics%s*", ""):gsub("^UHD%s*", "UHD "):gsub("^HD%s*", "HD ")
+    model = trim(model)
+    if model == "" or model == "Graphics" then return "INTEL IGPU" end
+    local lbl = "INTEL " .. model
+    if #lbl > 18 then lbl = lbl:sub(1, 18) end
+    return lbl:upper()
+  end
+  if s:match("AMD") or s:match("Radeon") then return "AMD GPU" end
+  if s:match("NVIDIA") then return "NVIDIA GPU" end
+  local lbl = s:upper()
+  if #lbl > 16 then lbl = lbl:sub(1, 16) end
+  return lbl
+end
+
+-- ---------------------------------------------------------------------------
+-- History sparklines (18 bars x 16 px, one sample per 2 s = 36 s window)
+-- ---------------------------------------------------------------------------
+
+local function fmtMbit(mb)
+  if mb >= 100 then return string.format("%.0fM", mb) end
+  if mb >= 10 then return string.format("%.1fM", mb) end
+  if mb >= 1 then return string.format("%.2fM", mb) end
+  return string.format("%.0fK", mb * 1000)
+end
+
+local function pushHist(name, v)
+  local b = hist[name].buf
+  b[#b + 1] = v
+  while #b > HIST_N do table.remove(b, 1) end
+end
+
+local function netHistMax()
+  local m = 10
+  for _, v in ipairs(hist.NET.buf) do
+    if v > m then m = v end
+  end
+  return m
+end
+
+local function redrawHist()
+  local netMax = netHistMax()
+  for _, name in ipairs(HIST_ORDER) do
+    local h = hist[name]
+    local buf = h.buf
+    local n = #buf
+    for p = 1, HIST_N do
+      local idx = n - (HIST_N - p)
+      local v = 0
+      if idx >= 1 then v = buf[idx] end
+      local pct
+      if name == "NET" then pct = clamp(v / netMax * 100, 0, 100)
+      else pct = clamp(v, 0, 100) end
+      local x = (p - 1) * 4
+      local shape
+      if pct <= 0 then
+        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color 26,38,50"
+      else
+        local hp = math.floor(HIST_H * pct / 100 + 0.5)
+        if hp < 1 then hp = 1 end
+        local z = zoneOf(pct, T_LOAD)
+        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z]
+      end
+      setOpt(h.meter, "Shape" .. p, shape)
+    end
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Drives strip
+-- ---------------------------------------------------------------------------
+
+local function updateDrives()
+  local list = {}
+  local totalFree = 0
+  for _, L in ipairs(LETTERS) do
+    local total = num("mDrv" .. L .. "Total") or 0
+    if total > 0 then
+      local free = clamp(num("mDrv" .. L .. "Free") or 0, 0, total)
+      local used = total - free
+      local pct = used / total * 100
+      local freeG = free / 1073741824
+      totalFree = totalFree + freeG
+      list[#list + 1] = { L = L, pct = pct, freeG = freeG, zone = zoneOf(pct, T_LOAD) }
+    end
+  end
+  local n = #list
+  if n > MAXSLOTS then n = MAXSLOTS end
+  local sw = 56
+  if n > 0 then
+    sw = math.floor((SLOT_W - (n - 1) * SLOT_GAP) / n)
+    if sw > 56 then sw = 56 end
+  end
+  local used = 0
+  if n > 0 then used = n * sw + (n - 1) * SLOT_GAP end
+  local x0 = SLOT_X0 + math.floor((SLOT_W - used) / 2)
+  for i = 1, MAXSLOTS do
+    local ltr, pct, free, trk, fil = "dLtr" .. i, "dPct" .. i, "dFree" .. i, "dTrk" .. i, "dFil" .. i
+    if i <= n then
+      local d = list[i]
+      local sx = x0 + (i - 1) * (sw + SLOT_GAP)
+      setOpt(ltr, "Hidden", "0"); setOpt(pct, "Hidden", "0"); setOpt(free, "Hidden", "0")
+      setOpt(trk, "Hidden", "0"); setOpt(fil, "Hidden", "0")
+      setOpt(ltr, "X", tostring(sx + 1))
+      setOpt(ltr, "Text", d.L)
+      setOpt(pct, "X", tostring(sx + sw))
+      setOpt(pct, "Text", f0(d.pct) .. "%")
+      setOpt(pct, "FontColor", COL[d.zone])
+      setOpt(free, "X", tostring(sx + 1))
+      if d.freeG >= 1000 then
+        setOpt(free, "Text", string.format("%.2fT", d.freeG / 1024))
+      else
+        setOpt(free, "Text", string.format("%.1fG", d.freeG))
+      end
+      local bw = sw - 2
+      if bw < 2 then bw = 2 end
+      setOpt(trk, "X", tostring(sx + 1))
+      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color 28,40,52")
+      local fw = math.floor(bw * clamp(d.pct, 0, 100) / 100 + 0.5)
+      if fw < 1 then fw = 1 end
+      setOpt(fil, "X", tostring(sx + 1))
+      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone])
+    else
+      setOpt(ltr, "Hidden", "1"); setOpt(pct, "Hidden", "1"); setOpt(free, "Hidden", "1")
+      setOpt(trk, "Hidden", "1"); setOpt(fil, "Hidden", "1")
+    end
+  end
+  setOpt("dInfo", "Text", string.format("FREE %.1fG", totalFree))
+end
+
+local function fmtMBs(b)
+  b = b or 0
+  if b < 0 then b = 0 end
+  if b >= 1073741824 then return string.format("%.1fG", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.1fM", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK", b / 1024) end
+  return "0"
+end
+
+local function fmtRate(bytes)
+  bytes = bytes or 0
+  if bytes < 0 then bytes = 0 end
+  local mb = bytes * 8 / 1048576
+  if mb >= 100 then return string.format("%.0fM", mb) end
+  if mb >= 1 then return string.format("%.1fM", mb) end
+  local kb = bytes * 8 / 1024
+  if kb >= 1 then return string.format("%.0fK", kb) end
+  return "0"
+end
+
+-- ---------------------------------------------------------------------------
+-- Hover tooltip: top process per resource (topproc.ps1, on demand)
+-- ---------------------------------------------------------------------------
+
+local function flush()
+  if dirty then
+    SKIN:Bang("!UpdateMeter", "*")
+    SKIN:Bang("!Redraw")
+    dirty = false
+  end
+end
+
+local function fmtBytes(b)
+  b = b or 0
+  if b >= 1073741824 then return string.format("%.1fG", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.0fM", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK", b / 1024) end
+  return string.format("%.0fB", b)
+end
+
+local function fmtByteRate(b)
+  b = b or 0
+  if b >= 1073741824 then return string.format("%.1fG/s", b / 1073741824) end
+  if b >= 1048576 then return string.format("%.1fM/s", b / 1048576) end
+  if b >= 1024 then return string.format("%.0fK/s", b / 1024) end
+  return string.format("%.0fB/s", b)
+end
+
+local function topValueText(metric, val)
+  if metric == "RAM" or metric == "GMEM" then return fmtBytes(val) end
+  if metric == "IO" then return fmtByteRate(val) end
+  if metric == "NET" then return f0(val) .. " conn" end
+  return f0(val) .. "%"
+end
+
+local function parseTop(raw)
+  raw = (raw or ""):gsub("\r", "")
+  for line in (raw .. "\n"):gmatch("(.-)\n") do
+    line = trim(line)
+    local m, name, val = line:match("^([A-Z]+)|([^|]*)|([^|]*)$")
+    if m ~= nil and HOVER_META[m] ~= nil then
+      local n = tonumber(val)
+      if n ~= nil and name ~= nil and name ~= "" then
+        topData[m] = { name = name, val = n }
+      end
+    end
+  end
+end
+
+local function hideHover()
+  setOpt("tipBox", "Hidden", "1")
+  setOpt("tipTag", "Hidden", "1")
+  setOpt("tipName", "Hidden", "1")
+  setOpt("tipVal", "Hidden", "1")
+  flush()
+end
+
+local function refreshHover()
+  if hoverId == nil then return end
+  local metric = TILE_TOP[hoverId]
+  if metric == nil then return end
+  local meta = HOVER_META[metric]
+  if meta == nil then return end
+  local d = topData[metric]
+  local name, val
+  if d ~= nil then
+    name = d.name
+    val = topValueText(metric, d.val)
+  elseif topBusy then
+    name = "scanning..."
+    val = "..."
+  else
+    name = "no data"
+    val = ""
+  end
+  setOpt("tipTag", "Text", meta.tag)
+  setOpt("tipName", "Text", name)
+  setOpt("tipVal", "Text", val)
+  setOpt("tipBox", "Hidden", "0")
+  setOpt("tipTag", "Hidden", "0")
+  setOpt("tipName", "Hidden", "0")
+  setOpt("tipVal", "Hidden", "0")
+  flush()
+end
+
+-- Called from the invisible tile hotspots: [!CommandMeasure mScript "Hover('CPU')"]
+function Hover(tile)
+  if TILE_TOP[tile] == nil then return end
+  hoverId = tile
+  if not topBusy and (tick - topFetchedTick >= 20) then
+    topBusy = true
+    topStartTick = tick
+    SKIN:Bang("!CommandMeasure", "mTopProc", "Run")
+  end
+  refreshHover()
+end
+
+function Unhover(tile)
+  if hoverId == tile then
+    hoverId = nil
+    hideHover()
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Main
+-- ---------------------------------------------------------------------------
+
+function Initialize()
+  CFG.NetMaxMbit    = getNumVar("NetMaxMbit", 1000)
+  CFG.CpuBaseMHz    = getNumVar("CpuBaseMHz", 3100)
+  CFG.CpuMaxMHz     = getNumVar("CpuMaxMHz", 3500)
+  CFG.Cores         = getNumVar("Cores", 4)
+  CFG.GpuClkMax     = getNumVar("GpuClkMax", 2000)
+  CFG.GpuMemTotalGB = getNumVar("GpuMemTotalGB", 4)
+  CFG.PwrMax        = getNumVar("PwrMax", 75)
+  CFG.GpuTempMax    = getNumVar("GpuTempMax", 100)
+  CFG.FanMaxRPM     = getNumVar("FanMaxRPM", 3000)
+  CFG.PingHost      = getVar("PingHost", "1.1.1.1")
+  CFG.ZonePulse     = getNumVar("ZonePulse", 1)
+  oc = {}
+  tick = 0
+  dirty = false
+  lastZone = {}
+  pendingPulse = nil
+  lastPulseTick = -100
+  smi = nil
+  lastRaw = nil
+  pwrAvg = nil
+  lastPwrRaw = nil
+  winGpu = nil
+  winNaCount = 0
+  arc = nil
+  lastArcRaw = nil
+  smiNextTick, smiEveryTicks, smiTries = 1, 6, 0
+  pwrNextTick, pwrEveryTicks, pwrTries = 1, 16, 0
+  winNextTick, winEveryTicks, winTries = 1, 20, 0
+  arcNextTick, arcEveryTicks, arcTries = 1, 6, 0
+  histNextTick = 1
+  hoverId = nil
+  topData = {}
+  topRaw = nil
+  topBusy = false
+  topDone = false
+  topStartTick = -1000
+  topFetchedTick = -1000
+  lastWinRaw = nil
+  for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
+end
+
+-- noSched == true: called from Kick() right after an async process finished.
+-- Parses the fresh output and redraws immediately without touching timers.
+function Update(noSched)
+  noSched = noSched == true
+  if not noSched then tick = tick + 1 end
+  pollSmi(noSched)
+  pollSmiPwr(noSched)
+  pollWinGpu(noSched)
+  pollArc(noSched)
+
+  -- Top-process tooltip data (run on demand by Hover; TopDone() is called by FinishAction)
+  if topDone then
+    topDone = false
+    topBusy = false
+    topFetchedTick = tick
+    local mtop = SKIN:GetMeasure("mTopProc")
+    local raw = ""
+    if mtop ~= nil then raw = mtop:GetStringValue() or "" end
+    topRaw = raw
+    topData = {}
+    if trim(raw) ~= "" then parseTop(raw) end
+    if hoverId ~= nil then refreshHover() end
+  end
+  if topBusy and tick - topStartTick > 50 then topBusy = false end
+
+  -- CPU
+  local curCpu = clamp(num("mCPU") or 0, 0, 100)
+  setTile("CPU", f0(curCpu) .. "%", CFG.Cores .. " CORES", curCpu, zoneOf(curCpu, T_LOAD))
+
+  -- CPU frequency: % Processor Performance * nominal (UsageMonitor Name=0,0 -> one core)
+  local perf = num("mCpuPerf") or 0
+  local mhz = perf > 0 and (perf / 100 * CFG.CpuBaseMHz) or 0
+  local cpuMaxTxt = string.format("MAX %.2fG", CFG.CpuMaxMHz / 1000)
+  if mhz > 0 then
+    local pct = clamp(mhz / CFG.CpuMaxMHz * 100, 0, 100)
+    setTile("FRQ", string.format("%.2fG", mhz / 1000), cpuMaxTxt, pct, zoneCalm(pct))
+  else
+    setTile("FRQ", "n/a", cpuMaxTxt, 0, 0)
+  end
+
+  updateCores()
+
+  -- Disk I/O tile (UsageMonitor PhysicalDisk _Total)
+  local busy = clamp(num("mDiskBusy") or 0, 0, 100)
+  local rd, wr = num("mDiskRead") or 0, num("mDiskWrite") or 0
+  setTile("IO", f0(busy) .. "%", "R" .. fmtMBs(rd) .. " W" .. fmtMBs(wr),
+    busy, zoneOf(busy, T_LOAD))
+
+  -- GPU via nvidia-smi only
+  local curGpu = nil
+  if smi ~= nil then
+    local gpuUse = smi.util
+    if gpuUse ~= nil then
+      gpuUse = clamp(gpuUse, 0, 100)
+      curGpu = gpuUse
+      local nm = (smi.name ~= nil and smi.name ~= "" and smi.name) or "NVIDIA GPU"
+      setTile("GPU", f0(gpuUse) .. "%", nm, gpuUse, zoneOf(gpuUse, T_LOAD))
+    else
+      setTile("GPU", "n/a", "NO GPU DATA", 0, 0)
+    end
+
+    if smi.temp ~= nil and smi.temp > 0 then
+      setTile("GTMP", f0(smi.temp) .. DEG .. "C", "CORE",
+        clamp(smi.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(smi.temp, T_TEMP))
+    else
+      setTile("GTMP", "n/a", "CORE", 0, 0)
+    end
+
+    if smi.clkCur ~= nil and smi.clkCur > 0 then
+      local cm = smi.clkMax or CFG.GpuClkMax
+      local pc = clamp(smi.clkCur / cm * 100, 0, 100)
+      setTile("GCLK", f0(smi.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
+    else
+      setTile("GCLK", "n/a", "NO DATA", 0, 0)
+    end
+
+    if smi.memUsed ~= nil and smi.memTotal ~= nil and smi.memTotal > 0 then
+      local pct = clamp(smi.memUsed / smi.memTotal * 100, 0, 100)
+      local usedTxt, totTxt
+      if smi.memUsed >= 1024 then usedTxt = string.format("%.1fG", smi.memUsed / 1024)
+      else usedTxt = f0(smi.memUsed) .. "M" end
+      if smi.memTotal >= 1024 then totTxt = string.format("%.1fG", smi.memTotal / 1024)
+      else totTxt = f0(smi.memTotal) .. "M" end
+      setTile("GMEM", usedTxt, totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD))
+    else
+      setTile("GMEM", "n/a", "NO DATA", 0, 0)
+    end
+
+    if smi.fan ~= nil then
+      local fp = clamp(smi.fan, 0, 100)
+      setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
+    else
+      setTile("FAN", "n/a", "SPEED", 0, 0)
+    end
+
+    local plim = smi.pwrLimit or CFG.PwrMax
+    local pwr = smi.pwr
+    if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
+    if pwr ~= nil and pwr > 0 then
+      local pp = clamp(pwr / plim * 100, 0, 100)
+      setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
+    else
+      setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
+    end
+  else
+    -- Fallback: Windows GPU performance counters (Intel/AMD integrated graphics, no nvidia-smi)
+    local label = gpuNameLabel()
+    if winGpu ~= nil then
+      curGpu = winGpu
+      setTile("GPU", f0(winGpu) .. "%", label, winGpu, zoneOf(winGpu, T_LOAD))
+    else
+      setTile("GPU", "n/a", label, 0, 0)
+    end
+
+    local memUsed = num("mGpuMemWin") or 0
+    local rt0 = num("mRamTotal") or 0
+    local memLimit = rt0 > 0 and rt0 / 2 or 0   -- Windows shared GPU memory is about half of RAM
+    if memUsed > 0 and memLimit > 0 then
+      local pct = clamp(memUsed / memLimit * 100, 0, 100)
+      setTile("GMEM", string.format("%.1fG", memUsed / 1073741824),
+        string.format("%.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+    else
+      setTile("GMEM", "n/a", label, 0, 0)
+    end
+
+    if arc ~= nil then
+      if arc.temp ~= nil and arc.temp > 0 then
+        setTile("GTMP", f0(arc.temp) .. DEG .. "C", "CORE",
+          clamp(arc.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(arc.temp, T_TEMP))
+      else
+        setTile("GTMP", "n/a", "CORE", 0, 0)
+      end
+      if arc.clkCur ~= nil and arc.clkCur > 0 then
+        local cm = arc.clkMax or CFG.GpuClkMax
+        local pc = clamp(arc.clkCur / cm * 100, 0, 100)
+        setTile("GCLK", f0(arc.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
+      else
+        setTile("GCLK", "n/a", "NO DATA", 0, 0)
+      end
+      if arc.fan ~= nil then
+        local fp = clamp(arc.fan, 0, 100)
+        setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
+      elseif arc.fanRpm ~= nil then
+        local fp = clamp(arc.fanRpm / CFG.FanMaxRPM * 100, 0, 100)
+        setTile("FAN", f0(arc.fanRpm) .. "R", "RPM", fp, zoneOf(fp, T_LOAD))
+      else
+        setTile("FAN", "n/a", "NO SENSOR", 0, 0)
+      end
+      local plim = arc.pwrLimit or CFG.PwrMax
+      local pwr = arc.pwr
+      if pwr ~= nil and pwr > 0 then
+        local pp = clamp(pwr / plim * 100, 0, 100)
+        setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
+      else
+        setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
+      end
+    else
+      setTile("GTMP", "n/a", "NO SENSOR", 0, 0)
+      setTile("GCLK", "n/a", "NO SENSOR", 0, 0)
+      setTile("FAN", "n/a", "NO SENSOR", 0, 0)
+      setTile("PWR", "n/a", "NO SENSOR", 0, 0)
+    end
+  end
+
+  -- RAM / SWAP
+  -- Rainmeter PhysicalMemory / SwapMemory without Total=1 return USED bytes
+  -- (same numbers as Task Manager "В памяти: используется" and "Выделено").
+  local curRamPct = 0
+  local rt, ru = num("mRamTotal") or 0, num("mRamUsed") or 0
+  if rt > 0 then
+    local pct = clamp(ru / rt * 100, 0, 100)
+    curRamPct = pct
+    setTile("RAM", string.format("%.1fG", ru / 1073741824),
+      string.format("%.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+  else
+    setTile("RAM", "n/a", "NO DATA", 0, 0)
+  end
+
+  local st, su = num("mSwapTotal") or 0, num("mSwapUsed") or 0
+  if st > 0 then
+    local pct = clamp(su / st * 100, 0, 100)
+    -- same "used GB / total / %" layout as RAM and GPU VRAM
+    setTile("SWAP", string.format("%.1fG", su / 1073741824),
+      string.format("%.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+  else
+    setTile("SWAP", "n/a", "NO PAGEFILE", 0, 0)
+  end
+
+  -- Network
+  local ni, no = num("mNetIn") or 0, num("mNetOut") or 0
+  local nm = CFG.NetMaxMbit
+  local nip = clamp(ni * 8 / 1048576 / nm * 100, 0, 100)
+  local nop = clamp(no * 8 / 1048576 / nm * 100, 0, 100)
+  local curNetMbit = (ni + no) * 8 / 1048576
+  setTile("NDOWN", fmtRate(ni), "MBIT/S", nip, zoneOf(nip, T_LOAD))
+  setTile("NUP", fmtRate(no), "MBIT/S", nop, zoneOf(nop, T_LOAD))
+
+  -- Ping (PingPlugin: round-trip ms; 30000 = timeout/failure)
+  local ping = num("mPing") or 0
+  if ping > 0 and ping < 30000 then
+    local pp = clamp(ping / 150 * 100, 0, 100)
+    setTile("PING", f0(ping) .. " ms", CFG.PingHost, pp, zoneOf(ping, T_PING))
+  else
+    setTile("PING", "OFF", CFG.PingHost .. " LOST", 100, 5)
+  end
+
+  -- Uptime
+  local up = num("mUptime") or 0
+  local d = math.floor(up / 86400)
+  local h = math.floor((up % 86400) / 3600)
+  local mi = math.floor((up % 3600) / 60)
+  local upTxt
+  if d > 0 then upTxt = d .. "d" .. h .. "h"
+  else upTxt = h .. "h" .. pad2(mi) .. "m" end
+  setTile("UP", upTxt, os.date("%d.%m %H:%M", os.time() - up), 0, 2)
+
+  -- History sparklines: sample every 2 s (4 ticks), redraw bars; labels update on change
+  if not noSched and tick >= histNextTick then
+    histNextTick = tick + 4
+    pushHist("CPU", curCpu)
+    pushHist("GPU", curGpu or 0)
+    pushHist("RAM", curRamPct)
+    pushHist("NET", curNetMbit)
+    redrawHist()
+  end
+  local cz = zoneOf(curCpu, T_LOAD)
+  setOpt("hvCPU", "Text", f0(curCpu) .. "%")
+  setOpt("hvCPU", "FontColor", COL[cz])
+  if curGpu ~= nil then
+    setOpt("hvGPU", "Text", f0(curGpu) .. "%")
+    setOpt("hvGPU", "FontColor", COL[zoneOf(curGpu, T_LOAD)])
+  else
+    setOpt("hvGPU", "Text", "--")
+    setOpt("hvGPU", "FontColor", "110,130,146")
+  end
+  setOpt("hvRAM", "Text", f0(curRamPct) .. "%")
+  setOpt("hvRAM", "FontColor", COL[zoneOf(curRamPct, T_LOAD)])
+  local netMax = netHistMax()
+  local netZone = zoneOf(clamp(curNetMbit / netMax * 100, 0, 100), T_LOAD)
+  setOpt("hvNET", "Text", fmtMbit(curNetMbit))
+  setOpt("hvNET", "FontColor", COL[netZone])
+
+  -- Drives strip
+  updateDrives()
+
+  -- Footer: data source status
+  local gpuSrc
+  if smi ~= nil then gpuSrc = "GPU SMI OK"
+  elseif arc ~= nil then gpuSrc = "GPU IGCL OK"
+  elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
+  else gpuSrc = "GPU --" end
+  setOpt("tStatus", "Text", "SRC: RAINMETER | " .. gpuSrc)
+
+  -- ActionTimer pulse for a tile whose zone just changed
+  applyPulse()
+
+  -- Redraw only when Lua actually changed something (native meters like the clock
+  -- are repainted by Rainmeter itself).
+  if dirty then
+    SKIN:Bang("!UpdateMeter", "*")
+    SKIN:Bang("!Redraw")
+    dirty = false
+  end
+  return 0
+end
+
+-- Called from RunCommand FinishAction of mSmi / mSmiPwr / mGpuWin:
+-- apply the fresh async result and repaint right away instead of waiting for the next tick.
+function Kick()
+  Update(true)
+end
+
+-- Called from RunCommand FinishAction of mTopProc (top-process tooltip script).
+-- Separate callback so an identical repeated result still completes the fetch.
+function TopDone()
+  topDone = true
+  Update(true)
+end
