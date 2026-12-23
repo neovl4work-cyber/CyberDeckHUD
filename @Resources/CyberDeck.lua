@@ -82,9 +82,12 @@ local TILE_TOP = {
 }
 local TOP_GROUP = { CPU = "cpu", GPU = "gpu", GMEM = "gpu", RAM = "cpu", IO = "cpu", NET = "net" }
 local TOP_MEASURE = { cpu = "mTopProcCPU", gpu = "mTopProcGPU", net = "mTopProcNET" }
+local TOP_GROUP_METRICS = { cpu = {"CPU", "RAM", "IO"}, gpu = {"GPU", "GMEM"}, net = {"NET"} }
 local hoverId = nil
 local topData = {}
 local topGroup = nil
+local topFetched = { cpu = -1000, gpu = -1000, net = -1000 }
+local topPrefetch = nil
 local topRaw = nil
 local topBusy = false
 local topDone = false
@@ -671,17 +674,23 @@ local function refreshHover()
   flush()
 end
 
+local function startTopGroup(group)
+  if topBusy or group == nil or TOP_MEASURE[group] == nil then return end
+  topBusy = true
+  topGroup = group
+  topStartTick = tick
+  SKIN:Bang("!CommandMeasure", TOP_MEASURE[group], "Run")
+end
+
 -- Called from the invisible tile hotspots: [!CommandMeasure mScript "Hover('CPU')"]
 function Hover(tile)
   if TILE_TOP[tile] == nil then return end
   hoverId = tile
   local metric = TILE_TOP[tile]
   local group = TOP_GROUP[metric]
-  if not topBusy and group ~= nil and (group ~= topGroup or tick - topFetchedTick >= 20) then
-    topBusy = true
-    topGroup = group
-    topStartTick = tick
-    SKIN:Bang("!CommandMeasure", TOP_MEASURE[group], "Run")
+  -- Cached result is shown immediately; a stale group refreshes in the background.
+  if group ~= nil and tick - (topFetched[group] or -1000) >= 20 then
+    startTopGroup(group)
   end
   refreshHover()
 end
@@ -734,6 +743,8 @@ function Initialize()
   topBusy = false
   topDone = false
   topGroup = nil
+  topFetched = { cpu = -1000, gpu = -1000, net = -1000 }
+  topPrefetch = { "cpu", "gpu", "net" }
   topStartTick = -1000
   topFetchedTick = -1000
   lastWinRaw = nil
@@ -754,16 +765,32 @@ function Update(noSched)
   if topDone then
     topDone = false
     topBusy = false
-    topFetchedTick = tick
-    local mtop = SKIN:GetMeasure(TOP_MEASURE[topGroup] or "mTopProcCPU")
+    local g = topGroup
+    local groupMetrics = g ~= nil and TOP_GROUP_METRICS[g] or nil
+    if groupMetrics ~= nil then
+      for _, m in ipairs(groupMetrics) do topData[m] = nil end
+    end
+    local mtop = SKIN:GetMeasure(TOP_MEASURE[g] or "mTopProcCPU")
     local raw = ""
     if mtop ~= nil then raw = mtop:GetStringValue() or "" end
     topRaw = raw
-    topData = {}
+    topFetchedTick = tick
     if trim(raw) ~= "" then parseTop(raw) end
+    if g ~= nil then topFetched[g] = tick end
+    -- If the cursor moved to another tile while this scan was running, refresh it next.
+    if hoverId ~= nil then
+      local metric = TILE_TOP[hoverId]
+      local need = metric ~= nil and TOP_GROUP[metric] or nil
+      if need ~= nil and tick - (topFetched[need] or -1000) >= 20 then startTopGroup(need) end
+    end
     if hoverId ~= nil then refreshHover() end
   end
   if topBusy and tick - topStartTick > 50 then topBusy = false end
+  -- Prefetch CPU/GPU/NET top-process data once after load so the first hover is instant.
+  if not noSched and hoverId == nil and not topBusy and topPrefetch ~= nil and #topPrefetch > 0 then
+    local g = table.remove(topPrefetch, 1)
+    if g ~= nil and tick - (topFetched[g] or -1000) >= 20 then startTopGroup(g) end
+  end
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
