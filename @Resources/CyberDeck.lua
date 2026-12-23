@@ -80,8 +80,11 @@ local TILE_TOP = {
   IO = "IO",
   NDOWN = "NET", NUP = "NET", PING = "NET",
 }
+local TOP_GROUP = { CPU = "cpu", GPU = "gpu", GMEM = "gpu", RAM = "cpu", IO = "cpu", NET = "net" }
+local TOP_MEASURE = { cpu = "mTopProcCPU", gpu = "mTopProcGPU", net = "mTopProcNET" }
 local hoverId = nil
 local topData = {}
+local topGroup = nil
 local topRaw = nil
 local topBusy = false
 local topDone = false
@@ -672,10 +675,13 @@ end
 function Hover(tile)
   if TILE_TOP[tile] == nil then return end
   hoverId = tile
-  if not topBusy and (tick - topFetchedTick >= 20) then
+  local metric = TILE_TOP[tile]
+  local group = TOP_GROUP[metric]
+  if not topBusy and group ~= nil and (group ~= topGroup or tick - topFetchedTick >= 20) then
     topBusy = true
+    topGroup = group
     topStartTick = tick
-    SKIN:Bang("!CommandMeasure", "mTopProc", "Run")
+    SKIN:Bang("!CommandMeasure", TOP_MEASURE[group], "Run")
   end
   refreshHover()
 end
@@ -727,6 +733,7 @@ function Initialize()
   topRaw = nil
   topBusy = false
   topDone = false
+  topGroup = nil
   topStartTick = -1000
   topFetchedTick = -1000
   lastWinRaw = nil
@@ -748,7 +755,7 @@ function Update(noSched)
     topDone = false
     topBusy = false
     topFetchedTick = tick
-    local mtop = SKIN:GetMeasure("mTopProc")
+    local mtop = SKIN:GetMeasure(TOP_MEASURE[topGroup] or "mTopProcCPU")
     local raw = ""
     if mtop ~= nil then raw = mtop:GetStringValue() or "" end
     topRaw = raw
