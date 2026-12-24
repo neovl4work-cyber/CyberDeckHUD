@@ -5,6 +5,8 @@
 --       redraw only when something changed, ActionTimer pulse on zone change.
 -- v3.1: Intel Arc telemetry (arcgpu.exe), stable WDDM GPU load, 1..6 dynamic CORES bars,
 --       fast topproc.exe per group + prefetch/10s cache for instant hover tooltip.
+-- v3.2: anti-flicker tile zones: EMA-smoothed values + hysteresis (deadband) + short dwell;
+--       tile text still shows raw readings.
 
 local DEG = string.char(176)
 -- Dark graphite default palette; overridden in Initialize from skin variables (cyberpunk theme).
@@ -49,6 +51,14 @@ resetPalette()
 local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
+local T_CALM = {20,45}
+-- Anti-flicker for tile zones: EMA smoothing + hysteresis (deadband) + short dwell.
+local HYST_LOAD = 2.5        -- percent points around 20/45/70/90
+local HYST_TEMP = 2.0        -- degrees C around 40/60/75/90
+local HYST_PING = 6          -- ms around 20/50/100/150
+local HYST_CALM = 2.5        -- percent points around 20/45 (clocks)
+local ZONE_ALPHA = 0.4       -- EMA weight of a new sample (1 = no smoothing)
+local ZONE_DWELL = 2         -- ticks (500 ms each) a new zone must hold before the color switches
 local MAX_CORES = 6
 local CORE_GAP = 3
 local FALLBACK_START_TICK = 3  -- let nvidia-smi answer before launching WDDM/Arc helpers
@@ -77,6 +87,7 @@ local tick = 0
 local dirty = false
 local lastZone = {}
 local lastVal = {}
+local zoneState = {}
 local pendingPulse = nil
 local lastPulseTick = -100
 local smi = nil
@@ -163,9 +174,40 @@ end
 
 -- Calm zones for "more is better" metrics (clocks): blue -> cyan -> green, never alarm colors.
 local function zoneCalm(pct)
-  if pct < 20 then return 1 end
-  if pct < 45 then return 2 end
-  return 3
+  return zoneOf(pct, T_CALM)
+end
+
+-- Zone with hysteresis: keep the current zone while the smoothed value stays within
+-- +/-hyst of its bounds, so a reading jittering around a threshold does not recolor the tile.
+local function zoneWithHyst(cur, v, thr, hyst)
+  local n = #thr + 1
+  if cur == nil or cur < 1 or cur > n then return zoneOf(v, thr) end
+  if cur < n and v >= thr[cur] + hyst then return zoneOf(v, thr) end
+  if cur > 1 and v <= thr[cur - 1] - hyst then return zoneOf(v, thr) end
+  return cur
+end
+
+-- Stable tile zone: EMA-smoothed value + hysteresis + short dwell (ZONE_DWELL ticks).
+-- The first sample after a reset (n/a, ping OFF, Initialize) snaps to the real zone.
+local function stableZone(id, v, thr, hyst)
+  local st = zoneState[id]
+  if st == nil then
+    st = { ema = v, zone = zoneOf(v, thr), target = nil, since = 0 }
+    zoneState[id] = st
+    return st.zone
+  end
+  st.ema = st.ema + ZONE_ALPHA * (v - st.ema)
+  local target = zoneWithHyst(st.zone, st.ema, thr, hyst)
+  if target == st.zone then
+    st.target = nil
+  elseif target ~= st.target then
+    st.target = target
+    st.since = tick
+  elseif tick - st.since >= ZONE_DWELL - 1 then
+    st.zone = target
+    st.target = nil
+  end
+  return st.zone
 end
 
 local function setOpt(meter, opt, val)
@@ -314,13 +356,19 @@ local function tileShape(fill, stroke)
     " | StrokeWidth 1 | Stroke Color " .. stroke
 end
 
-local function setTile(id, text, sub, pct, zone)
+local function setTile(id, text, sub, pct, zone, raw, thr, hyst)
   text = text or ""
   sub = sub or ""
   setOpt("v" .. id, "Text", text)
   setOpt("s" .. id, "Text", sub)
 
   local active = zone ~= nil and zone > 0
+  -- Anti-flicker: the tile color follows the smoothed/hysteresis zone; the text stays raw.
+  if active and raw ~= nil and thr ~= nil then
+    zone = stableZone(id, raw, thr, hyst or 0)
+  else
+    zoneState[id] = nil
+  end
   checkZone(id, active and zone or 0, pct or 0)
   local col, fill, stroke, w
   local alarm = active and zone >= PAL.alarmZone
@@ -359,7 +407,7 @@ end
 
 local function updateCores()
   local avg = clamp(num("mCPU") or 0, 0, 100)
-  local za = zoneOf(avg, T_LOAD)
+  local za = stableZone("CORES", avg, T_LOAD, HYST_LOAD)
   local alarm = za >= PAL.alarmZone
   checkZone("CORES", za, avg)
   if PAL.flat then
@@ -396,7 +444,7 @@ local function updateCores()
     if i < n then
       local bx = tx + x0 + i * (bw + CORE_GAP)
       local v = clamp(num("mCPU" .. i) or 0, 0, 100)
-      local z = zoneOf(v, T_LOAD)
+      local z = stableZone("CORE" .. i, v, T_LOAD, HYST_LOAD)
       local h = math.floor(28 * v / 100 + 0.5)
       if h < 1 then h = 1 end
       setOpt(fil, "Hidden", "0")
@@ -409,6 +457,7 @@ local function updateCores()
       setOpt(val, "Text", f0(v))
       setOpt(val, "FontColor", COL[z])
     else
+      zoneState["CORE" .. i] = nil
       setOpt(fil, "Hidden", "1")
       setOpt(val, "Hidden", "1")
     end
@@ -928,6 +977,7 @@ function Initialize()
   dirty = false
   lastZone = {}
   lastVal = {}
+  zoneState = {}
   pendingPulse = nil
   lastPulseTick = -100
   smi = nil
@@ -1000,7 +1050,8 @@ function Update(noSched)
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
-  setTile("CPU", f0(curCpu) .. "%", (CFG.CoreN or 4) .. " CORES", curCpu, zoneOf(curCpu, T_LOAD))
+  setTile("CPU", f0(curCpu) .. "%", (CFG.CoreN or 4) .. " CORES", curCpu, zoneOf(curCpu, T_LOAD),
+    curCpu, T_LOAD, HYST_LOAD)
 
   -- CPU frequency: % Processor Performance * nominal (UsageMonitor Name=0,0 -> one core)
   local perf = num("mCpuPerf") or 0
@@ -1008,7 +1059,8 @@ function Update(noSched)
   local cpuMaxTxt = string.format("MAX %.2fG", CFG.CpuMaxMHz / 1000)
   if mhz > 0 then
     local pct = clamp(mhz / CFG.CpuMaxMHz * 100, 0, 100)
-    setTile("FRQ", string.format("%.2fG", mhz / 1000), cpuMaxTxt, pct, zoneCalm(pct))
+    setTile("FRQ", string.format("%.2fG", mhz / 1000), cpuMaxTxt, pct, zoneCalm(pct),
+      pct, T_CALM, HYST_CALM)
   else
     setTile("FRQ", "n/a", cpuMaxTxt, 0, 0)
   end
@@ -1019,7 +1071,7 @@ function Update(noSched)
   local busy = clamp(num("mDiskBusy") or 0, 0, 100)
   local rd, wr = num("mDiskRead") or 0, num("mDiskWrite") or 0
   setTile("IO", f0(busy) .. "%", "R" .. fmtMBs(rd) .. " W" .. fmtMBs(wr),
-    busy, zoneOf(busy, T_LOAD))
+    busy, zoneOf(busy, T_LOAD), busy, T_LOAD, HYST_LOAD)
 
   -- GPU via nvidia-smi only
   local curGpu = nil
@@ -1029,14 +1081,16 @@ function Update(noSched)
       gpuUse = clamp(gpuUse, 0, 100)
       curGpu = gpuUse
       local nm = (smi.name ~= nil and smi.name ~= "" and smi.name) or "NVIDIA GPU"
-      setTile("GPU", f0(gpuUse) .. "%", nm, gpuUse, zoneOf(gpuUse, T_LOAD))
+      setTile("GPU", f0(gpuUse) .. "%", nm, gpuUse, zoneOf(gpuUse, T_LOAD),
+        gpuUse, T_LOAD, HYST_LOAD)
     else
       setTile("GPU", "n/a", "NO GPU DATA", 0, 0)
     end
 
     if smi.temp ~= nil and smi.temp > 0 then
       setTile("GTMP", f0(smi.temp) .. DEG .. "C", "CORE",
-        clamp(smi.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(smi.temp, T_TEMP))
+        clamp(smi.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(smi.temp, T_TEMP),
+        smi.temp, T_TEMP, HYST_TEMP)
     else
       setTile("GTMP", "n/a", "CORE", 0, 0)
     end
@@ -1044,7 +1098,8 @@ function Update(noSched)
     if smi.clkCur ~= nil and smi.clkCur > 0 then
       local cm = smi.clkMax or CFG.GpuClkMax
       local pc = clamp(smi.clkCur / cm * 100, 0, 100)
-      setTile("GCLK", f0(smi.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
+      setTile("GCLK", f0(smi.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc),
+        pc, T_CALM, HYST_CALM)
     else
       setTile("GCLK", "n/a", "NO DATA", 0, 0)
     end
@@ -1056,14 +1111,15 @@ function Update(noSched)
       else usedTxt = f0(smi.memUsed) .. "M" end
       if smi.memTotal >= 1024 then totTxt = string.format("%.1fG", smi.memTotal / 1024)
       else totTxt = f0(smi.memTotal) .. "M" end
-      setTile("GMEM", usedTxt, totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD))
+      setTile("GMEM", usedTxt, totTxt .. " / " .. f0(pct) .. "%", pct, zoneOf(pct, T_LOAD),
+        pct, T_LOAD, HYST_LOAD)
     else
       setTile("GMEM", "n/a", "NO DATA", 0, 0)
     end
 
     if smi.fan ~= nil then
       local fp = clamp(smi.fan, 0, 100)
-      setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
+      setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD), fp, T_LOAD, HYST_LOAD)
     else
       setTile("FAN", "n/a", "SPEED", 0, 0)
     end
@@ -1075,7 +1131,8 @@ function Update(noSched)
     if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
     if pwr ~= nil and pwr > 0 then
       local pp = clamp(pwr / plim * 100, 0, 100)
-      setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
+      setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD),
+        pp, T_LOAD, HYST_LOAD)
     else
       setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
     end
@@ -1084,7 +1141,8 @@ function Update(noSched)
     local label = gpuNameLabel()
     if winGpu ~= nil then
       curGpu = winGpu
-      setTile("GPU", f0(winGpu) .. "%", label, winGpu, zoneOf(winGpu, T_LOAD))
+      setTile("GPU", f0(winGpu) .. "%", label, winGpu, zoneOf(winGpu, T_LOAD),
+        winGpu, T_LOAD, HYST_LOAD)
     else
       setTile("GPU", "n/a", label, 0, 0)
     end
@@ -1095,7 +1153,8 @@ function Update(noSched)
     if memUsed > 0 and memLimit > 0 then
       local pct = clamp(memUsed / memLimit * 100, 0, 100)
       setTile("GMEM", string.format("%.1fG", memUsed / 1073741824),
-        string.format("%.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+        string.format("%.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD),
+        pct, T_LOAD, HYST_LOAD)
     else
       setTile("GMEM", "n/a", label, 0, 0)
     end
@@ -1103,7 +1162,8 @@ function Update(noSched)
     if arc ~= nil then
       if arc.temp ~= nil and arc.temp > 0 then
         setTile("GTMP", f0(arc.temp) .. DEG .. "C", "CORE",
-          clamp(arc.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(arc.temp, T_TEMP))
+          clamp(arc.temp / CFG.GpuTempMax * 100, 0, 100), zoneOf(arc.temp, T_TEMP),
+          arc.temp, T_TEMP, HYST_TEMP)
       else
         setTile("GTMP", "n/a", "CORE", 0, 0)
       end
@@ -1112,18 +1172,19 @@ function Update(noSched)
         if not cm or cm <= 0 then cm = CFG.GpuClkMax end
         if not cm or cm <= 0 then cm = 1 end
         local pc = clamp(arc.clkCur / cm * 100, 0, 100)
-        setTile("GCLK", f0(arc.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
+        setTile("GCLK", f0(arc.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc),
+          pc, T_CALM, HYST_CALM)
       else
         setTile("GCLK", "n/a", "NO DATA", 0, 0)
       end
       if arc.fan ~= nil then
         local fp = clamp(arc.fan, 0, 100)
-        setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
+        setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD), fp, T_LOAD, HYST_LOAD)
       elseif arc.fanRpm ~= nil then
         local fmax = CFG.FanMaxRPM
         if not fmax or fmax <= 0 then fmax = 3000 end
         local fp = clamp(arc.fanRpm / fmax * 100, 0, 100)
-        setTile("FAN", f0(arc.fanRpm) .. "R", "RPM", fp, zoneOf(fp, T_LOAD))
+        setTile("FAN", f0(arc.fanRpm) .. "R", "RPM", fp, zoneOf(fp, T_LOAD), fp, T_LOAD, HYST_LOAD)
       else
         setTile("FAN", "n/a", "NO SENSOR", 0, 0)
       end
@@ -1133,7 +1194,8 @@ function Update(noSched)
       local pwr = arc.pwr
       if pwr ~= nil and pwr > 0 then
         local pp = clamp(pwr / plim * 100, 0, 100)
-        setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD))
+        setTile("PWR", f0(pwr) .. "W", f0(plim) .. "W / " .. f0(pp) .. "%", pp, zoneOf(pp, T_LOAD),
+          pp, T_LOAD, HYST_LOAD)
       else
         setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
       end
@@ -1154,7 +1216,8 @@ function Update(noSched)
     local pct = clamp(ru / rt * 100, 0, 100)
     curRamPct = pct
     setTile("RAM", string.format("%.1fG", ru / 1073741824),
-      string.format("%.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+      string.format("%.1fG / %s%%", rt / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD),
+      pct, T_LOAD, HYST_LOAD)
   else
     setTile("RAM", "n/a", "NO DATA", 0, 0)
   end
@@ -1164,7 +1227,8 @@ function Update(noSched)
     local pct = clamp(su / st * 100, 0, 100)
     -- same "used GB / total / %" layout as RAM and GPU VRAM
     setTile("SWAP", string.format("%.1fG", su / 1073741824),
-      string.format("%.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD))
+      string.format("%.1fG / %s%%", st / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD),
+      pct, T_LOAD, HYST_LOAD)
   else
     setTile("SWAP", "n/a", "NO PAGEFILE", 0, 0)
   end
@@ -1175,14 +1239,15 @@ function Update(noSched)
   local nip = clamp(ni * 8 / 1048576 / nm * 100, 0, 100)
   local nop = clamp(no * 8 / 1048576 / nm * 100, 0, 100)
   local curNetMbit = (ni + no) * 8 / 1048576
-  setTile("NDOWN", fmtRate(ni), "MBIT/S", nip, zoneOf(nip, T_LOAD))
-  setTile("NUP", fmtRate(no), "MBIT/S", nop, zoneOf(nop, T_LOAD))
+  setTile("NDOWN", fmtRate(ni), "MBIT/S", nip, zoneOf(nip, T_LOAD), nip, T_LOAD, HYST_LOAD)
+  setTile("NUP", fmtRate(no), "MBIT/S", nop, zoneOf(nop, T_LOAD), nop, T_LOAD, HYST_LOAD)
 
   -- Ping (PingPlugin: round-trip ms; 30000 = timeout/failure)
   local ping = num("mPing") or 0
   if ping > 0 and ping < 30000 then
     local pp = clamp(ping / 150 * 100, 0, 100)
-    setTile("PING", f0(ping) .. " ms", CFG.PingHost, pp, zoneOf(ping, T_PING))
+    setTile("PING", f0(ping) .. " ms", CFG.PingHost, pp, zoneOf(ping, T_PING),
+      ping, T_PING, HYST_PING)
   else
     setTile("PING", "OFF", CFG.PingHost .. " LOST", 100, 5)
   end
