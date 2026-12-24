@@ -218,16 +218,16 @@ local function setOpt(meter, opt, val)
   SKIN:Bang("!SetOption", meter, opt, val)
 end
 
--- Remember each tile's zone and raw value. A pulse is scheduled only for an UPWARD zone
--- move (current value > previous value): load drops and recoveries never flash the tile.
+-- Remember each tile's zone. A pulse is scheduled only for an UPWARD zone move
+-- of an active tile (n/a -> data, drops and recoveries never flash the tile).
+-- Note: raw v > prevV is NOT required here: with EMA + hysteresis + dwell the zone
+-- is committed 1-2 ticks after the rise, when the raw reading may already be flat.
 local function checkZone(id, z, v)
   local prevZ = lastZone[id]
-  local prevV = lastVal[id]
   lastZone[id] = z
   lastVal[id] = v
   if CFG.ZonePulse == 0 then return end
-  if prevZ ~= nil and prevV ~= nil and z > 0 and z ~= prevZ
-     and v ~= nil and v > prevV and pendingPulse == nil then
+  if prevZ ~= nil and prevZ > 0 and z > prevZ and pendingPulse == nil then
     pendingPulse = { id = id, zone = z }
   end
 end
