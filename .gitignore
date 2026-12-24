@@ -1,0 +1,7 @@
+# Локальные проверки и временные файлы
+*.log
+WebParserDump.txt
+check-*.png
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,23 +1,57 @@
--- CyberDeck HUD v3.0 - controller (ASCII only)
--- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi (RunCommand).
+-- CyberDeck HUD v3.1 - controller (ASCII only)
+-- No HWiNFO: Rainmeter built-in measures, UsageMonitor, PingPlugin, nvidia-smi, Intel Arc IGCL helper.
 -- Tiles are highlighted (fill + border) by their load zone.
 -- v2.4: 500 ms tick, async results applied immediately on FinishAction (Kick),
 --       redraw only when something changed, ActionTimer pulse on zone change.
+-- v3.1: Intel Arc telemetry (arcgpu.exe), stable WDDM GPU load, 1..6 dynamic CORES bars,
+--       fast topproc.exe per group + prefetch/10s cache for instant hover tooltip.
 
 local DEG = string.char(176)
-local ZCOL = {
-  {46,120,255},   -- 1 blue
-  {44,201,255},   -- 2 cyan
-  {55,224,58},    -- 3 green
-  {255,170,0},    -- 4 amber
-  {255,46,46},    -- 5 red
+-- Dark graphite default palette; overridden in Initialize from skin variables (cyberpunk theme).
+local DEFAULT_ZCOL = {
+  {138,180,248},  -- 1 soft blue
+  {111,199,193},  -- 2 soft teal
+  {143,209,139},  -- 3 soft green
+  {229,181,103},  -- 4 soft amber
+  {224,123,123},  -- 5 soft red
 }
-local COL = {"46,120,255", "44,201,255", "55,224,58", "255,170,0", "255,46,46"}
-local NEUTRAL_FILL = "13,19,26,236"
-local NEUTRAL_STROKE = "34,48,62,255"
+local DEFAULT_COL = {"138,180,248", "111,199,193", "143,209,139", "229,181,103", "224,123,123"}
+local DEFAULT_PAL = {
+  base = {47,50,56},
+  neutralFill = "43,46,51,238",
+  neutralStroke = "60,64,71,255",
+  neutralBar = "112,118,128",
+  track = "62,66,74",
+  driveTrack = "62,66,74",
+  value = "230,232,236",
+  alarmValue = "240,168,168",
+  inactiveValue = "140,146,156",
+  subActive = "176,182,191",
+  subInactive = "126,132,142",
+  alarmZone = 5,
+  mix = 0,
+  alarmMix = 0,
+  flat = false,
+}
+local ZCOL = {}
+local COL = {}
+local PAL = {}
+local function resetPalette()
+  for i = 1, 5 do
+    ZCOL[i] = { DEFAULT_ZCOL[i][1], DEFAULT_ZCOL[i][2], DEFAULT_ZCOL[i][3] }
+    COL[i] = DEFAULT_COL[i]
+  end
+  for k, v in pairs(DEFAULT_PAL) do
+    if type(v) == "table" then PAL[k] = { v[1], v[2], v[3] } else PAL[k] = v end
+  end
+end
+resetPalette()
 local T_LOAD = {20,45,70,90}
 local T_TEMP = {40,60,75,90}
 local T_PING = {20,50,100,150}
+local MAX_CORES = 6
+local CORE_GAP = 3
+local FALLBACK_START_TICK = 3  -- let nvidia-smi answer before launching WDDM/Arc helpers
 
 -- geometry (must match CyberDeck.ini): square tiles 72x72, panel 320x462
 local TW, TH = 72, 72
@@ -42,6 +76,7 @@ local oc = {}
 local tick = 0
 local dirty = false
 local lastZone = {}
+local lastVal = {}
 local pendingPulse = nil
 local lastPulseTick = -100
 local smi = nil
@@ -51,6 +86,7 @@ local lastPwrRaw = nil
 -- Windows GPU counters fallback (Intel/AMD iGPU when nvidia-smi is absent)
 local winGpu = nil
 local winNaCount = 0
+-- Intel Arc telemetry (IGCL helper arcgpu.exe) when nvidia-smi is absent
 local arc = nil
 local lastArcRaw = nil
 -- all timers are in 500 ms ticks (Update=500)
@@ -62,7 +98,7 @@ local histNextTick = 1                                     -- history sample: 2 
 
 local HIST_N = 14
 local HIST_H = 16
--- hover tooltip: top process per resource (topproc.ps1)
+-- hover tooltip: top process per resource (topproc.exe; topproc.ps1 is fallback)
 local HOVER_META = {
   CPU  = { tag = "TOP CPU" },
   GPU  = { tag = "TOP GPU LOAD" },
@@ -94,6 +130,8 @@ local topDone = false
 local topStartTick = -1000
 local topFetchedTick = -1000
 local lastWinRaw = nil
+local fxNoiseFlip = false
+local fxNextGlitchTick = 8
 local HIST_ORDER = {"CPU", "GPU", "RAM", "NET"}
 local hist = {
   CPU = { buf = {}, meter = "hsCPU", val = "hvCPU" },
@@ -138,12 +176,16 @@ local function setOpt(meter, opt, val)
   SKIN:Bang("!SetOption", meter, opt, val)
 end
 
--- Remember the zone of every tile; a change schedules a short ActionTimer pulse.
-local function checkZone(id, z)
-  local prev = lastZone[id]
+-- Remember each tile's zone and raw value. A pulse is scheduled only for an UPWARD zone
+-- move (current value > previous value): load drops and recoveries never flash the tile.
+local function checkZone(id, z, v)
+  local prevZ = lastZone[id]
+  local prevV = lastVal[id]
   lastZone[id] = z
+  lastVal[id] = v
   if CFG.ZonePulse == 0 then return end
-  if prev ~= nil and prev ~= z and z > 0 and pendingPulse == nil then
+  if prevZ ~= nil and prevV ~= nil and z > 0 and z ~= prevZ
+     and v ~= nil and v > prevV and pendingPulse == nil then
     pendingPulse = { id = id, zone = z }
   end
 end
@@ -161,6 +203,57 @@ local function applyPulse()
   SKIN:Bang("!SetVariable", "PulseY", tostring(ROWS[p[2]]))
   SKIN:Bang("!SetVariable", "PulseCol", COL[z])
   SKIN:Bang("!CommandMeasure", "mPulseAnim", "Execute 1")
+end
+
+-- Cyberpunk FX: random noise frames (not sine), subtle panel alpha noise, occasional VHS glitch bars.
+local function updateFx()
+  if not PAL.fx then return end
+  fxNoiseFlip = not fxNoiseFlip
+  setOpt("fxNoiseA", "Hidden", fxNoiseFlip and "1" or "0")
+  setOpt("fxNoiseB", "Hidden", fxNoiseFlip and "0" or "1")
+  setOpt("fxNoiseA", "ImageTint", "255,255,255," .. math.random(150, 245))
+  setOpt("fxNoiseB", "ImageTint", "255,255,255," .. math.random(150, 245))
+  SKIN:Bang("!SetVariable", "PanelFill", "0,0,0," .. (235 + math.random(0, 6)))
+  if tick >= fxNextGlitchTick then
+    local cols = { "44,201,255", "255,46,166", "255,255,255" }
+    -- Randomized burst: 3..6 bars, optional wide tear line and bright white scan tear.
+    local n = math.random(3, 6)
+    local wide = math.random(1, 100) <= 65
+    local white = math.random(1, 100) <= 60
+    for i = 1, 6 do
+      local key = (i == 1) and "Shape" or ("Shape" .. i)
+      local shape
+      if i > n then
+        shape = "Rectangle 0,0,0,0,0 | StrokeWidth 0"
+      elseif i == 1 and white then
+        local w = math.random(120, 296)
+        local h = math.random(1, 3)
+        local x = math.random(4, 316 - w)
+        local y = math.random(14, 448 - h)
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color 255,255,255," .. math.random(90, 180) .. " | StrokeWidth 0"
+      elseif i == 2 and wide then
+        local w = math.random(280, 310)
+        local x = math.random(2, 320 - w)
+        local y = math.random(14, 446)
+        local c = cols[math.random(1, 3)]
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. ",2,0 | Fill Color " .. c .. "," .. math.random(80, 150) .. " | StrokeWidth 0"
+      else
+        local w = math.random(24, 296)
+        local h = math.random(1, 5)
+        local x = math.random(4, 316 - w)
+        local y = math.random(14, 448 - h)
+        local c = cols[math.random(1, 3)]
+        shape = "Rectangle " .. x .. "," .. y .. "," .. w .. "," .. h .. ",0 | Fill Color " .. c .. "," .. math.random(70, 185) .. " | StrokeWidth 0"
+      end
+      setOpt("fxGlitch", key, shape)
+    end
+    -- ActionTimer hides fxGlitch directly, bypassing setOpt's cache: clear the cached Hidden
+    -- value so every new glitch actually re-shows the meter.
+    oc["fxGlitch.Hidden"] = nil
+    setOpt("fxGlitch", "Hidden", "0")
+    SKIN:Bang("!CommandMeasure", "mFxAnim", "Execute " .. math.random(1, 4))
+    fxNextGlitchTick = tick + math.random(3, 18)  -- scattered next burst in ~1.5..9 s
+  end
 end
 
 local function num(name)
@@ -189,10 +282,10 @@ end
 
 -- Mix zone color into the dark tile base for a tinted "glass" fill.
 local function tint(n, t)
-  local c = ZCOL[n]
-  local r = math.floor(13 * (1 - t) + c[1] * t + 0.5)
-  local g = math.floor(19 * (1 - t) + c[2] * t + 0.5)
-  local b = math.floor(26 * (1 - t) + c[3] * t + 0.5)
+  local c = ZCOL[n] or ZCOL[1]
+  local r = math.floor(PAL.base[1] * (1 - t) + c[1] * t + 0.5)
+  local g = math.floor(PAL.base[2] * (1 - t) + c[2] * t + 0.5)
+  local b = math.floor(PAL.base[3] * (1 - t) + c[3] * t + 0.5)
   return r .. "," .. g .. "," .. b .. ",236"
 end
 
@@ -200,8 +293,23 @@ end
 -- Tile helpers
 -- ---------------------------------------------------------------------------
 
--- Standard tile: highlighted background + accent strip + bottom bar.
--- zone == 0 / nil -> inactive: neutral dark tile, dim value, no bar.
+-- Active tile fill: plain white in the flat light default theme, tinted base otherwise.
+local function activeFill()
+  if PAL.flat then
+    return PAL.base[1] .. "," .. PAL.base[2] .. "," .. PAL.base[3] .. ",236"
+  end
+  return nil
+end
+
+-- Default theme uses rounded cards (radius 8); cyberpunk uses a chamfered Path shape.
+local function tileShape(fill, stroke)
+  if PAL.fx then
+    return "Path TilePath | Fill Color " .. fill .. " | StrokeWidth 1 | Stroke Color " .. stroke
+  end
+  return "Rectangle 0,0," .. TW .. "," .. TH .. ",8 | Fill Color " .. fill ..
+    " | StrokeWidth 1 | Stroke Color " .. stroke
+end
+
 local function setTile(id, text, sub, pct, zone)
   text = text or ""
   sub = sub or ""
@@ -209,55 +317,97 @@ local function setTile(id, text, sub, pct, zone)
   setOpt("s" .. id, "Text", sub)
 
   local active = zone ~= nil and zone > 0
-  checkZone(id, active and zone or 0)
+  checkZone(id, active and zone or 0, pct or 0)
   local col, fill, stroke, w
+  local alarm = active and zone >= PAL.alarmZone
   if active then
     col = COL[zone]
-    -- same tint strength for every zone so all tiles look equally weighted;
-    -- red alarm is only slightly stronger, border a bit brighter
-    fill = tint(zone, zone == 5 and 0.24 or 0.16)
-    stroke = col .. (zone == 5 and ",255" or ",200")
+    if PAL.flat then
+      -- simple neutral card: zone color only in the bottom bar / alarm value
+      fill = activeFill()
+      stroke = PAL.neutralStroke
+    else
+      -- slightly stronger tint/border for alarm zones, regular for normal zones
+      fill = tint(zone, alarm and PAL.alarmMix or PAL.mix)
+      stroke = col .. (alarm and ",255" or ",200")
+    end
     w = math.floor(BARW * clamp(pct or 0, 0, 100) / 100 + 0.5)
     if w < 0 then w = 0 end
   else
-    col = "70,90,105"
-    fill = NEUTRAL_FILL
-    stroke = NEUTRAL_STROKE
+    col = PAL.neutralBar
+    fill = PAL.neutralFill
+    stroke = PAL.neutralStroke
     w = 0
   end
 
-  setOpt("b" .. id, "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
-    " | StrokeWidth 1 | Stroke Color " .. stroke)
-  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col)
+  setOpt("b" .. id, "Shape", tileShape(fill, stroke))
+  setOpt("f" .. id, "Shape", "Rectangle 0,0," .. w .. ",2,1 | Fill Color " .. col .. " | StrokeWidth 0")
 
-  local vcol = "235,243,250"
+  local vcol = PAL.value
   if not active then
-    vcol = "125,145,160"
-  elseif zone == 5 then
-    vcol = "255,190,190"
+    vcol = PAL.inactiveValue
+  elseif alarm then
+    vcol = PAL.alarmValue
   end
   setOpt("v" .. id, "FontColor", vcol)
-  setOpt("s" .. id, "FontColor", active and "170,196,214" or "115,135,150")
+  setOpt("s" .. id, "FontColor", active and PAL.subActive or PAL.subInactive)
 end
 
 local function updateCores()
   local avg = clamp(num("mCPU") or 0, 0, 100)
   local za = zoneOf(avg, T_LOAD)
-  checkZone("CORES", za)
-  setOpt("bCORES", "Shape",
-    "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. tint(za, 0.16) ..
-    " | StrokeWidth 1 | Stroke Color " .. COL[za] .. ",200")
-  setOpt("vCORES", "FontColor", "235,243,250")
-  for i = 0, 5 do
-    local v = clamp(num("mCPU" .. i) or 0, 0, 100)
-    local z = zoneOf(v, T_LOAD)
-    local h = math.floor(28 * v / 100 + 0.5)
-    if h < 1 then h = 1 end
-    setOpt("cFil" .. i, "Shape",
-      "Rectangle 0," .. (28 - h) .. ",8," .. h .. ",1 | Fill Color " .. COL[z])
-    setOpt("cVal" .. i, "Text", f0(v))
-    setOpt("cVal" .. i, "FontColor", COL[z])
+  local alarm = za >= PAL.alarmZone
+  checkZone("CORES", za, avg)
+  if PAL.flat then
+    setOpt("bCORES", "Shape", tileShape(activeFill(), PAL.neutralStroke))
+  else
+    setOpt("bCORES", "Shape", tileShape(tint(za, alarm and PAL.alarmMix or PAL.mix), COL[za] .. (alarm and ",255" or ",200")))
+  end
+  setOpt("vCORES", "FontColor", PAL.value)
+
+  local n = CFG.CoreN or 4
+  local p = TILE_POS.CORES
+  local tx, ty = COLS[p[1]], ROWS[p[2]]
+  local bw = math.floor((TW - 8 - (n - 1) * CORE_GAP) / n)  -- 64 px inner width
+  if bw > 12 then bw = 12 end
+  if bw < 4 then bw = 4 end
+  local total = n * bw + (n - 1) * CORE_GAP
+  local x0 = math.floor((TW - total) / 2)
+  local fs = 5.5
+  if n == 5 then fs = 5.0 elseif n >= 6 then fs = 4.5 end
+
+  -- Track shapes live on one meter; unused ShapeN slots are collapsed to zero size.
+  for k = 1, MAX_CORES do
+    local key = (k == 1) and "Shape" or ("Shape" .. k)
+    if k <= n then
+      local rx = x0 + (k - 1) * (bw + CORE_GAP)
+      setOpt("cTrk", key, "Rectangle " .. rx .. ",0," .. bw .. ",28,1 | Fill Color " .. PAL.track .. " | StrokeWidth 0")
+    else
+      setOpt("cTrk", key, "Rectangle 0,0,0,0,0 | StrokeWidth 0")
+    end
+  end
+
+  for i = 0, MAX_CORES - 1 do
+    local fil, val = "cFil" .. i, "cVal" .. i
+    if i < n then
+      local bx = tx + x0 + i * (bw + CORE_GAP)
+      local v = clamp(num("mCPU" .. i) or 0, 0, 100)
+      local z = zoneOf(v, T_LOAD)
+      local h = math.floor(28 * v / 100 + 0.5)
+      if h < 1 then h = 1 end
+      setOpt(fil, "Hidden", "0")
+      setOpt(fil, "X", tostring(bx))
+      setOpt(fil, "Shape",
+        "Rectangle 0," .. (28 - h) .. "," .. bw .. "," .. h .. ",1 | Fill Color " .. COL[z] .. " | StrokeWidth 0")
+      setOpt(val, "Hidden", "0")
+      setOpt(val, "X", tostring(bx + math.floor(bw / 2)))
+      setOpt(val, "FontSize", tostring(fs))
+      setOpt(val, "Text", f0(v))
+      setOpt(val, "FontColor", COL[z])
+    else
+      setOpt(fil, "Hidden", "1")
+      setOpt(val, "Hidden", "1")
+    end
   end
 end
 
@@ -364,7 +514,8 @@ local function pollWinGpu(noSched)
   local ms = SKIN:GetMeasure("mGpuWin")
   if not ms then return end
   if smi ~= nil then return end
-  if not noSched and tick >= winNextTick then
+  -- Give nvidia-smi a moment to answer first: do not launch PowerShell fallback on NVIDIA GPUs.
+  if not noSched and tick >= FALLBACK_START_TICK and tick >= winNextTick then
     winNextTick = tick + winEveryTicks
     winTries = winTries + 1
     SKIN:Bang("!CommandMeasure", "mGpuWin", "Run")
@@ -381,9 +532,16 @@ local function pollWinGpu(noSched)
         winEveryTicks = 20
         winTries = 0
       elseif s:upper() == "NA" then
-        -- transient failures are common while GPU counters reset; keep the last value
+        -- gpuwin.ps1 retries 3 times per run; repeated NA means the counter set is unavailable.
+        -- Count consecutive samples even when the output text stays "NA", then slow down.
         winNaCount = winNaCount + 1
-        if winNaCount >= 3 then winGpu = nil end
+        if winNaCount >= 3 then
+          winGpu = nil
+          winEveryTicks = 120
+          winNextTick = tick + winEveryTicks
+        else
+          lastWinRaw = nil
+        end
       end
     end
   end
@@ -416,7 +574,7 @@ local function pollArc(noSched)
   local ms = SKIN:GetMeasure("mArcGpu")
   if not ms then return end
   if smi ~= nil then return end
-  if not noSched and tick >= arcNextTick then
+  if not noSched and tick >= FALLBACK_START_TICK and tick >= arcNextTick then
     arcNextTick = tick + arcEveryTicks
     arcTries = arcTries + 1
     SKIN:Bang("!CommandMeasure", "mArcGpu", "Run")
@@ -425,12 +583,16 @@ local function pollArc(noSched)
   if raw ~= lastArcRaw then
     lastArcRaw = raw
     arc = parseArc(raw)
-    if arc ~= nil then arcEveryTicks = 6 end
+    if arc ~= nil then
+      arcTries = 0
+      arcEveryTicks = 6
+    end
   end
   if arc == nil and arcTries >= 3 then
     arcEveryTicks = 60
   end
 end
+
 -- Short adapter label from the registry DriverDesc (HKLM ...\0000\DriverDesc).
 local function gpuNameLabel()
   local m = SKIN:GetMeasure("mGpuName")
@@ -455,7 +617,7 @@ local function gpuNameLabel()
 end
 
 -- ---------------------------------------------------------------------------
--- History sparklines (18 bars x 16 px, one sample per 2 s = 36 s window)
+-- History sparklines (14 bars x 16 px, one sample per 2 s = 28 s window)
 -- ---------------------------------------------------------------------------
 
 local function fmtMbit(mb)
@@ -495,12 +657,12 @@ local function redrawHist()
       local x = (p - 1) * 4
       local shape
       if pct <= 0 then
-        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color 26,38,50"
+        shape = "Rectangle " .. x .. "," .. (HIST_H - 1) .. ",3,1,0 | Fill Color " .. PAL.track .. " | StrokeWidth 0"
       else
         local hp = math.floor(HIST_H * pct / 100 + 0.5)
         if hp < 1 then hp = 1 end
         local z = zoneOf(pct, T_LOAD)
-        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z]
+        shape = "Rectangle " .. x .. "," .. (HIST_H - hp) .. ",3," .. hp .. ",0 | Fill Color " .. COL[z] .. " | StrokeWidth 0"
       end
       setOpt(h.meter, "Shape" .. p, shape)
     end
@@ -556,11 +718,11 @@ local function updateDrives()
       local bw = sw - 2
       if bw < 2 then bw = 2 end
       setOpt(trk, "X", tostring(sx + 1))
-      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color 28,40,52")
+      setOpt(trk, "Shape", "Rectangle 0,0," .. bw .. ",2,1 | Fill Color " .. PAL.driveTrack .. " | StrokeWidth 0")
       local fw = math.floor(bw * clamp(d.pct, 0, 100) / 100 + 0.5)
       if fw < 1 then fw = 1 end
       setOpt(fil, "X", tostring(sx + 1))
-      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone])
+      setOpt(fil, "Shape", "Rectangle 0,0," .. fw .. ",2,1 | Fill Color " .. COL[d.zone] .. " | StrokeWidth 0")
     else
       setOpt(ltr, "Hidden", "1"); setOpt(pct, "Hidden", "1"); setOpt(free, "Hidden", "1")
       setOpt(trk, "Hidden", "1"); setOpt(fil, "Hidden", "1")
@@ -590,7 +752,7 @@ local function fmtRate(bytes)
 end
 
 -- ---------------------------------------------------------------------------
--- Hover tooltip: top process per resource (topproc.ps1, on demand)
+-- Hover tooltip: top process per resource (topproc.exe groups cpu/gpu/net, prefetched)
 -- ---------------------------------------------------------------------------
 
 local function flush()
@@ -711,6 +873,9 @@ function Initialize()
   CFG.CpuBaseMHz    = getNumVar("CpuBaseMHz", 3100)
   CFG.CpuMaxMHz     = getNumVar("CpuMaxMHz", 3500)
   CFG.Cores         = getNumVar("Cores", 4)
+  CFG.CoreN         = math.floor(CFG.Cores + 0.5)
+  if CFG.CoreN < 1 then CFG.CoreN = 1 end
+  if CFG.CoreN > MAX_CORES then CFG.CoreN = MAX_CORES end
   CFG.GpuClkMax     = getNumVar("GpuClkMax", 2000)
   CFG.GpuMemTotalGB = getNumVar("GpuMemTotalGB", 4)
   CFG.PwrMax        = getNumVar("PwrMax", 75)
@@ -718,10 +883,46 @@ function Initialize()
   CFG.FanMaxRPM     = getNumVar("FanMaxRPM", 3000)
   CFG.PingHost      = getVar("PingHost", "1.1.1.1")
   CFG.ZonePulse     = getNumVar("ZonePulse", 1)
+  -- Theme palette (default / cyberpunk) comes from [Variables] of the active variant INI.
+  resetPalette()
+  local function parseRGB(s)
+    local r, g, b = tostring(s or ""):match("(%d+)%s*,%s*(%d+)%s*,%s*(%d+)")
+    if not r then return nil end
+    return { tonumber(r), tonumber(g), tonumber(b) }, r .. "," .. g .. "," .. b
+  end
+  for i = 1, 5 do
+    local c, s = parseRGB(getVar("ZoneCol" .. i, ""))
+    if c then ZCOL[i] = c; COL[i] = s end
+  end
+  local base = parseRGB(getVar("TileBase", ""))
+  if base then PAL.base = base end
+  local function setPalStr(var, key)
+    local v = getVar(var, "")
+    if v ~= "" then PAL[key] = v end
+  end
+  setPalStr("TileNeutralFill", "neutralFill")
+  setPalStr("TileNeutralStroke", "neutralStroke")
+  setPalStr("TileNeutralBar", "neutralBar")
+  setPalStr("TileTrack", "track")
+  setPalStr("TileValue", "value")
+  setPalStr("TileAlarmValue", "alarmValue")
+  setPalStr("TileInactiveValue", "inactiveValue")
+  setPalStr("TileSubActive", "subActive")
+  setPalStr("TileSubInactive", "subInactive")
+  setPalStr("DriveTrack", "driveTrack")
+  PAL.alarmZone = math.floor(tonumber(getVar("AlarmZone", tostring(PAL.alarmZone))) or PAL.alarmZone)
+  PAL.mix = tonumber(getVar("TileTintMix", tostring(PAL.mix))) or PAL.mix
+  PAL.alarmMix = tonumber(getVar("TileAlarmMix", tostring(PAL.alarmMix))) or PAL.alarmMix
+  PAL.fx = (getVar("UiTheme", "default") == "cyberpunk")
+  PAL.flat = getVar("TileFlat", "0") == "1"
+  if PAL.fx then math.randomseed(os.time()) end
+  fxNoiseFlip = false
+  fxNextGlitchTick = math.random(3, 12)
   oc = {}
   tick = 0
   dirty = false
   lastZone = {}
+  lastVal = {}
   pendingPulse = nil
   lastPulseTick = -100
   smi = nil
@@ -761,7 +962,7 @@ function Update(noSched)
   pollWinGpu(noSched)
   pollArc(noSched)
 
-  -- Top-process tooltip data (run on demand by Hover; TopDone() is called by FinishAction)
+  -- Top-process tooltip data (see TopDone() and group measures mTopProcCPU/GPU/NET)
   if topDone then
     topDone = false
     topBusy = false
@@ -794,7 +995,7 @@ function Update(noSched)
 
   -- CPU
   local curCpu = clamp(num("mCPU") or 0, 0, 100)
-  setTile("CPU", f0(curCpu) .. "%", CFG.Cores .. " CORES", curCpu, zoneOf(curCpu, T_LOAD))
+  setTile("CPU", f0(curCpu) .. "%", (CFG.CoreN or 4) .. " CORES", curCpu, zoneOf(curCpu, T_LOAD))
 
   -- CPU frequency: % Processor Performance * nominal (UsageMonitor Name=0,0 -> one core)
   local perf = num("mCpuPerf") or 0
@@ -863,6 +1064,8 @@ function Update(noSched)
     end
 
     local plim = smi.pwrLimit or CFG.PwrMax
+    if not plim or plim <= 0 then plim = CFG.PwrMax end
+    if not plim or plim <= 0 then plim = 1 end
     local pwr = smi.pwr
     if pwr == nil then pwr = pwrAvg end  -- Power Samples Avg (power.draw is [N/A] on GTX 1050 Ti)
     if pwr ~= nil and pwr > 0 then
@@ -901,6 +1104,8 @@ function Update(noSched)
       end
       if arc.clkCur ~= nil and arc.clkCur > 0 then
         local cm = arc.clkMax or CFG.GpuClkMax
+        if not cm or cm <= 0 then cm = CFG.GpuClkMax end
+        if not cm or cm <= 0 then cm = 1 end
         local pc = clamp(arc.clkCur / cm * 100, 0, 100)
         setTile("GCLK", f0(arc.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc))
       else
@@ -910,12 +1115,16 @@ function Update(noSched)
         local fp = clamp(arc.fan, 0, 100)
         setTile("FAN", f0(fp) .. "%", "SPEED", fp, zoneOf(fp, T_LOAD))
       elseif arc.fanRpm ~= nil then
-        local fp = clamp(arc.fanRpm / CFG.FanMaxRPM * 100, 0, 100)
+        local fmax = CFG.FanMaxRPM
+        if not fmax or fmax <= 0 then fmax = 3000 end
+        local fp = clamp(arc.fanRpm / fmax * 100, 0, 100)
         setTile("FAN", f0(arc.fanRpm) .. "R", "RPM", fp, zoneOf(fp, T_LOAD))
       else
         setTile("FAN", "n/a", "NO SENSOR", 0, 0)
       end
       local plim = arc.pwrLimit or CFG.PwrMax
+      if not plim or plim <= 0 then plim = CFG.PwrMax end
+      if not plim or plim <= 0 then plim = 1 end
       local pwr = arc.pwr
       if pwr ~= nil and pwr > 0 then
         local pp = clamp(pwr / plim * 100, 0, 100)
@@ -1012,16 +1221,28 @@ function Update(noSched)
   -- Drives strip
   updateDrives()
 
-  -- Footer: data source status
-  local gpuSrc
-  if smi ~= nil then gpuSrc = "GPU SMI OK"
-  elseif arc ~= nil then gpuSrc = "GPU IGCL OK"
-  elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
-  else gpuSrc = "GPU --" end
-  setOpt("tStatus", "Text", "SRC: RAINMETER | " .. gpuSrc)
+  -- Footer: data source status (plain labels in light default, compact SRC line in cyberpunk)
+  local statusText
+  if PAL.flat then
+    if smi ~= nil then statusText = "GPU: NVIDIA"
+    elseif arc ~= nil then statusText = "GPU: Intel Arc"
+    elseif winGpu ~= nil then statusText = "GPU: Windows"
+    else statusText = "GPU: n/a" end
+  else
+    local gpuSrc
+    if smi ~= nil then gpuSrc = "GPU SMI OK"
+    elseif arc ~= nil then gpuSrc = "GPU IGCL OK"
+    elseif winGpu ~= nil then gpuSrc = "GPU WDDM OK"
+    else gpuSrc = "GPU --" end
+    statusText = "SRC: RAINMETER | " .. gpuSrc
+  end
+  setOpt("tStatus", "Text", statusText)
 
   -- ActionTimer pulse for a tile whose zone just changed
   applyPulse()
+
+  -- Cyberpunk: noise flicker + occasional VHS glitch (once per normal tick, not on async Kick)
+  if not noSched then updateFx() end
 
   -- Redraw only when Lua actually changed something (native meters like the clock
   -- are repainted by Rainmeter itself).
@@ -1039,7 +1260,7 @@ function Kick()
   Update(true)
 end
 
--- Called from RunCommand FinishAction of mTopProc (top-process tooltip script).
+-- Called from RunCommand FinishAction of mTopProcCPU/GPU/NET (top-process helper).
 -- Separate callback so an identical repeated result still completes the fetch.
 function TopDone()
   topDone = true
