@@ -301,10 +301,14 @@ local function activeFill()
   return nil
 end
 
--- Default theme uses rounded cards (radius 8); cyberpunk uses a chamfered Path shape.
+-- Default theme uses rounded cards (radius 8); default old uses v3.0 radius 4; cyberpunk uses a chamfered Path shape.
 local function tileShape(fill, stroke)
   if PAL.fx then
     return "Path TilePath | Fill Color " .. fill .. " | StrokeWidth 1 | Stroke Color " .. stroke
+  end
+  if PAL.old then
+    return "Rectangle 0,0," .. TW .. "," .. TH .. ",4 | Fill Color " .. fill ..
+      " | StrokeWidth 1 | Stroke Color " .. stroke
   end
   return "Rectangle 0,0," .. TW .. "," .. TH .. ",8 | Fill Color " .. fill ..
     " | StrokeWidth 1 | Stroke Color " .. stroke
@@ -914,6 +918,7 @@ function Initialize()
   PAL.mix = tonumber(getVar("TileTintMix", tostring(PAL.mix))) or PAL.mix
   PAL.alarmMix = tonumber(getVar("TileAlarmMix", tostring(PAL.alarmMix))) or PAL.alarmMix
   PAL.fx = (getVar("UiTheme", "default") == "cyberpunk")
+  PAL.old = (getVar("UiTheme", "default") == "old")
   PAL.flat = getVar("TileFlat", "0") == "1"
   if PAL.fx then math.randomseed(os.time()) end
   fxNoiseFlip = false
