@@ -127,18 +127,18 @@ local TILE_TOP = {
   IO = "IO",
   NDOWN = "NET", NUP = "NET", PING = "NET",
 }
+local TOP_GROUPS = { "cpu", "gpu", "net" }
 local TOP_GROUP = { CPU = "cpu", GPU = "gpu", GMEM = "gpu", RAM = "cpu", IO = "cpu", NET = "net" }
 local TOP_MEASURE = { cpu = "mTopProcCPU", gpu = "mTopProcGPU", net = "mTopProcNET" }
 local TOP_GROUP_METRICS = { cpu = {"CPU", "RAM", "IO"}, gpu = {"GPU", "GMEM"}, net = {"NET"} }
 local hoverId = nil
 local topData = {}
-local topGroup = nil
 local topFetched = { cpu = -1000, gpu = -1000, net = -1000 }
-local topPrefetch = nil
+local topPrefetchPending = true
 local topRaw = nil
-local topBusy = false
-local topDone = false
-local topStartTick = -1000
+local topBusy = {}
+local topDone = {}
+local topStart = {}
 local topFetchedTick = -1000
 local lastWinRaw = nil
 local fxNoiseFlip = false
@@ -840,6 +840,7 @@ local function topValueText(metric, val)
 end
 
 local function parseTop(raw)
+  local parsed = {}
   raw = (raw or ""):gsub("\r", "")
   for line in (raw .. "\n"):gmatch("(.-)\n") do
     line = trim(line)
@@ -847,10 +848,46 @@ local function parseTop(raw)
     if m ~= nil and HOVER_META[m] ~= nil then
       local n = tonumber(val)
       if n ~= nil and name ~= nil and name ~= "" then
-        topData[m] = { name = name, val = n }
+        parsed[m] = { name = name, val = n }
       end
     end
   end
+  return parsed
+end
+
+-- Persistent last-good top-process cache: shown instantly after a Rainmeter/skin
+-- restart while fresh values are being scanned in the background.
+local TOP_CACHE_ORDER = { "CPU", "RAM", "IO", "GPU", "GMEM", "NET" }
+local function topCachePath()
+  local appdata = os.getenv("APPDATA")
+  if appdata == nil or appdata == "" then return nil end
+  return appdata .. "\\Rainmeter\\CyberDeckHUD-topcache.txt"
+end
+
+local function saveTopCache()
+  local path = topCachePath()
+  if path == nil then return end
+  local f = io.open(path, "w")
+  if f == nil then return end
+  for _, m in ipairs(TOP_CACHE_ORDER) do
+    local d = topData[m]
+    if d ~= nil and d.name ~= nil then
+      local nm = tostring(d.name):gsub("[|\r\n]", " ")
+      f:write(m, "|", nm, "|", string.format("%.0f", d.val or 0), "\n")
+    end
+  end
+  f:close()
+end
+
+local function loadTopCache()
+  local path = topCachePath()
+  if path == nil then return {} end
+  local f = io.open(path, "r")
+  if f == nil then return {} end
+  local raw = f:read("*a")
+  f:close()
+  if raw == nil then return {} end
+  return parseTop(raw)
 end
 
 local function hideHover()
@@ -867,12 +904,13 @@ local function refreshHover()
   if metric == nil then return end
   local meta = HOVER_META[metric]
   if meta == nil then return end
+  local grp = TOP_GROUP[metric]
   local d = topData[metric]
   local name, val
   if d ~= nil then
     name = d.name
     val = topValueText(metric, d.val)
-  elseif topBusy then
+  elseif grp ~= nil and topBusy[grp] then
     name = "scanning..."
     val = "..."
   else
@@ -890,10 +928,10 @@ local function refreshHover()
 end
 
 local function startTopGroup(group)
-  if topBusy or group == nil or TOP_MEASURE[group] == nil then return end
-  topBusy = true
-  topGroup = group
-  topStartTick = tick
+  if group == nil or TOP_MEASURE[group] == nil then return end
+  if topBusy[group] then return end
+  topBusy[group] = true
+  topStart[group] = tick
   SKIN:Bang("!CommandMeasure", TOP_MEASURE[group], "Run")
 end
 
@@ -994,14 +1032,13 @@ function Initialize()
   arcNextTick, arcEveryTicks, arcTries = 1, 6, 0
   histNextTick = 1
   hoverId = nil
-  topData = {}
+  topData = loadTopCache()
   topRaw = nil
-  topBusy = false
-  topDone = false
-  topGroup = nil
+  topBusy = {}
+  topDone = {}
+  topStart = {}
   topFetched = { cpu = -1000, gpu = -1000, net = -1000 }
-  topPrefetch = { "cpu", "gpu", "net" }
-  topStartTick = -1000
+  topPrefetchPending = true
   topFetchedTick = -1000
   lastWinRaw = nil
   for _, name in ipairs(HIST_ORDER) do hist[name].buf = {} end
@@ -1017,35 +1054,43 @@ function Update(noSched)
   pollWinGpu(noSched)
   pollArc(noSched)
 
-  -- Top-process tooltip data (see TopDone() and group measures mTopProcCPU/GPU/NET)
-  if topDone then
-    topDone = false
-    topBusy = false
-    local g = topGroup
-    local groupMetrics = g ~= nil and TOP_GROUP_METRICS[g] or nil
-    if groupMetrics ~= nil then
-      for _, m in ipairs(groupMetrics) do topData[m] = nil end
+  -- Top-process tooltip data (see TopDone(group) and measures mTopProcCPU/GPU/NET).
+  -- Each group is tracked independently so cpu/gpu/net can be scanned in parallel.
+  for _, g in ipairs(TOP_GROUPS) do
+    if topDone[g] then
+      topDone[g] = nil
+      topBusy[g] = false
+      local mtop = SKIN:GetMeasure(TOP_MEASURE[g])
+      local raw = ""
+      if mtop ~= nil then raw = mtop:GetStringValue() or "" end
+      topRaw = raw
+      local parsed = parseTop(raw)
+      if next(parsed) ~= nil then
+        -- Replace only this group's metrics, and only with a non-empty result:
+        -- an empty/failed scan keeps the last good values instead of wiping the cache.
+        local groupMetrics = TOP_GROUP_METRICS[g]
+        if groupMetrics ~= nil then
+          for _, m in ipairs(groupMetrics) do topData[m] = nil end
+        end
+        for m, d in pairs(parsed) do topData[m] = d end
+        saveTopCache()
+      end
+      topFetched[g] = tick
+      topFetchedTick = tick
+      if hoverId ~= nil then
+        local metric = TILE_TOP[hoverId]
+        local need = metric ~= nil and TOP_GROUP[metric] or nil
+        if need == g then refreshHover() end
+      end
     end
-    local mtop = SKIN:GetMeasure(TOP_MEASURE[g] or "mTopProcCPU")
-    local raw = ""
-    if mtop ~= nil then raw = mtop:GetStringValue() or "" end
-    topRaw = raw
-    topFetchedTick = tick
-    if trim(raw) ~= "" then parseTop(raw) end
-    if g ~= nil then topFetched[g] = tick end
-    -- If the cursor moved to another tile while this scan was running, refresh it next.
-    if hoverId ~= nil then
-      local metric = TILE_TOP[hoverId]
-      local need = metric ~= nil and TOP_GROUP[metric] or nil
-      if need ~= nil and tick - (topFetched[need] or -1000) >= 20 then startTopGroup(need) end
-    end
-    if hoverId ~= nil then refreshHover() end
+    if topBusy[g] and tick - (topStart[g] or -1000) > 50 then topBusy[g] = false end
   end
-  if topBusy and tick - topStartTick > 50 then topBusy = false end
-  -- Prefetch CPU/GPU/NET top-process data once after load so the first hover is instant.
-  if not noSched and hoverId == nil and not topBusy and topPrefetch ~= nil and #topPrefetch > 0 then
-    local g = table.remove(topPrefetch, 1)
-    if g ~= nil and tick - (topFetched[g] or -1000) >= 20 then startTopGroup(g) end
+  -- Prefetch cpu, gpu and net in parallel once after load so the first hover is instant.
+  if not noSched and topPrefetchPending then
+    topPrefetchPending = false
+    for _, g in ipairs(TOP_GROUPS) do
+      if tick - (topFetched[g] or -1000) >= 20 then startTopGroup(g) end
+    end
   end
 
   -- CPU
@@ -1331,8 +1376,9 @@ function Kick()
 end
 
 -- Called from RunCommand FinishAction of mTopProcCPU/GPU/NET (top-process helper).
--- Separate callback so an identical repeated result still completes the fetch.
-function TopDone()
-  topDone = true
+-- Separate callback with the explicit group so parallel scans never mix up results.
+function TopDone(group)
+  if group == nil or TOP_MEASURE[group] == nil then return end
+  topDone[group] = true
   Update(true)
 end
