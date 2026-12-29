@@ -603,7 +603,8 @@ local function pollWinGpu(noSched)
   end
 end
 
--- Intel Arc telemetry (IGCL helper @Resources\arcgpu.exe): temp|clkCur|clkMax|pwr|pwrLimit|fanPct|fanRpm
+-- Intel Arc telemetry (IGCL helper @Resources\arcgpu.exe):
+-- temp|clkCur|clkMax|pwr|pwrLimit|fanPct|fanRpm|vramMB|name
 local function parseArc(raw)
   if raw == nil then return nil end
   raw = raw:gsub("[\r\n]+", "")
@@ -615,9 +616,14 @@ local function parseArc(raw)
     if s == nil or s == "" then return nil end
     return tonumber((s:gsub(",", ".")))
   end
+  local name = f[9] or ""
+  if #f > 9 then
+    for i = 10, #f do name = name .. "|" .. f[i] end
+  end
   local t = {
     temp = n(f[1]), clkCur = n(f[2]), clkMax = n(f[3]),
     pwr = n(f[4]), pwrLimit = n(f[5]), fan = n(f[6]), fanRpm = n(f[7]),
+    vramMB = n(f[8]), name = trim(name),
   }
   if t.temp == nil and t.clkCur == nil and t.pwr == nil then return nil end
   return t
@@ -635,7 +641,10 @@ local function pollArc(noSched)
   local raw = ms:GetStringValue() or ""
   if raw ~= lastArcRaw then
     lastArcRaw = raw
-    arc = parseArc(raw)
+    local prevPeak = (arc ~= nil and arc.peakClk) or 0
+    local parsed = parseArc(raw)
+    if parsed ~= nil then parsed.peakClk = prevPeak end
+    arc = parsed
     if arc ~= nil then
       arcTries = 0
       arcEveryTicks = 6
@@ -646,16 +655,23 @@ local function pollArc(noSched)
   end
 end
 
--- Short adapter label from the registry DriverDesc (HKLM ...\0000\DriverDesc).
-local function gpuNameLabel()
-  local m = SKIN:GetMeasure("mGpuName")
+-- Short adapter label: override (arcgpu.exe) or registry DriverDesc (...\0000\DriverDesc).
+local function gpuNameLabel(override)
   local s = ""
-  if m then s = trim(m:GetStringValue() or "") end
+  if override ~= nil and trim(override) ~= "" then
+    s = trim(override)
+  else
+    local m = SKIN:GetMeasure("mGpuName")
+    if m then s = trim(m:GetStringValue() or "") end
+  end
   s = s:gsub("%(R%)", ""):gsub("%(TM%)", ""):gsub("%s+", " ")
   s = trim(s)
+  s = s:gsub("^Intel%s+", "Intel "):gsub("%s+Graphics$", "")
+  s = trim(s)
   if s == "" then return "WINDOWS GPU" end
-  if s:match("Intel") then
-    local model = s:gsub("^Intel%s*", ""):gsub("^Graphics%s*", ""):gsub("^UHD%s*", "UHD "):gsub("^HD%s*", "HD ")
+  if s:match("Intel") or s:match("Arc") then
+    local model = s:gsub("^Intel%s*", "")
+    model = model:gsub("^Arc%s*", "Arc "):gsub("^UHD%s+Graphics%s*", "UHD "):gsub("^HD%s+Graphics%s*", "HD "):gsub("^Graphics%s*", "")
     model = trim(model)
     if model == "" or model == "Graphics" then return "INTEL IGPU" end
     local lbl = "INTEL " .. model
@@ -961,10 +977,15 @@ end
 
 function Initialize()
   CFG.NetMaxMbit    = getNumVar("NetMaxMbit", 1000)
-  CFG.CpuBaseMHz    = getNumVar("CpuBaseMHz", 3100)
+  CFG.CpuBaseMHz    = getNumVar("CpuBaseMHz", 0)
+  CFG.CpuBaseAuto   = (CFG.CpuBaseMHz <= 0)   -- 0 = auto from HKLM\HARDWARE\...\~MHz (mCpuBaseReg)
+  if CFG.CpuBaseAuto then CFG.CpuBaseMHz = 3100 end
   CFG.CpuMaxMHz     = getNumVar("CpuMaxMHz", 3500)
-  CFG.Cores         = getNumVar("Cores", 4)
+  CFG.Cores         = getNumVar("Cores", 6)
   CFG.CoreN         = math.floor(CFG.Cores + 0.5)
+  -- Auto-limit drawn bars to the real logical CPU count (Windows env), so Cores=6 is safe on a 4-core CPU.
+  local sysCores = tonumber((os.getenv and os.getenv("NUMBER_OF_PROCESSORS")) or "")
+  if sysCores and sysCores > 0 and CFG.CoreN > sysCores then CFG.CoreN = sysCores end
   if CFG.CoreN < 1 then CFG.CoreN = 1 end
   if CFG.CoreN > MAX_CORES then CFG.CoreN = MAX_CORES end
   CFG.GpuClkMax     = getNumVar("GpuClkMax", 2000)
@@ -1053,6 +1074,18 @@ function Update(noSched)
   pollSmiPwr(noSched)
   pollWinGpu(noSched)
   pollArc(noSched)
+
+  -- CPU base frequency auto-detection (CpuBaseMHz=0): read HKLM\HARDWARE\...\0\~MHz once available.
+  if CFG.CpuBaseAuto then
+    local b = num("mCpuBaseReg") or 0
+    if b > 100 then
+      CFG.CpuBaseMHz = b
+      CFG.CpuBaseAuto = false
+      -- Config was tuned for a slower CPU (e.g. CpuMaxMHz=3500): scale MAX up for this CPU
+      -- (Arc A380 PC with 3600 MHz 6-core CPU -> ~4600 MHz); an explicit larger value is kept.
+      if CFG.CpuMaxMHz < b * 1.1 then CFG.CpuMaxMHz = math.floor(b * 1.28 + 0.5) end
+    end
+  end
 
   -- Top-process tooltip data (see TopDone(group) and measures mTopProcCPU/GPU/NET).
   -- Each group is tracked independently so cpu/gpu/net can be scanned in parallel.
@@ -1182,8 +1215,10 @@ function Update(noSched)
       setTile("PWR", "n/a", "LIMIT " .. f0(plim) .. "W", 0, 0)
     end
   else
-    -- Fallback: Windows GPU performance counters (Intel/AMD integrated graphics, no nvidia-smi)
-    local label = gpuNameLabel()
+    -- Fallback: Windows GPU performance counters (Intel/AMD iGPU or Intel Arc, no nvidia-smi)
+    local arcLabel = nil
+    if arc ~= nil and arc.name ~= nil and arc.name ~= "" then arcLabel = arc.name end
+    local label = gpuNameLabel(arcLabel)
     if winGpu ~= nil then
       curGpu = winGpu
       setTile("GPU", f0(winGpu) .. "%", label, winGpu, zoneOf(winGpu, T_LOAD),
@@ -1192,10 +1227,24 @@ function Update(noSched)
       setTile("GPU", "n/a", label, 0, 0)
     end
 
-    local memUsed = num("mGpuMemWin") or 0
     local rt0 = num("mRamTotal") or 0
-    local memLimit = rt0 > 0 and rt0 / 2 or 0   -- Windows shared GPU memory is about half of RAM
-    if memUsed > 0 and memLimit > 0 then
+    local memUsed, memLimit = nil, nil
+    if arc ~= nil then
+      -- Intel Arc (A380 = 6 GB): dedicated VRAM budget from arcgpu.exe (registry qwMemorySize),
+      -- usage from GPU Adapter Memory\Dedicated Usage (mGpuMemDed). Text stays raw.
+      local ded = num("mGpuMemDed")
+      if ded == nil then ded = 0 end
+      local vramMB = arc.vramMB or 0
+      if vramMB > 0 then memLimit = vramMB * 1048576
+      elseif CFG.GpuMemTotalGB and CFG.GpuMemTotalGB > 0 then memLimit = CFG.GpuMemTotalGB * 1073741824 end
+      memUsed = ded
+    end
+    if memUsed == nil or memLimit == nil or memLimit <= 0 then
+      -- shared-memory fallback for iGPU / unknown adapter (~half of RAM)
+      memUsed = num("mGpuMemWin") or 0
+      memLimit = rt0 > 0 and rt0 / 2 or 0
+    end
+    if memLimit > 0 then
       local pct = clamp(memUsed / memLimit * 100, 0, 100)
       setTile("GMEM", string.format("%.1fG", memUsed / 1073741824),
         string.format("%.1fG / %s%%", memLimit / 1073741824, f0(pct)), pct, zoneOf(pct, T_LOAD),
@@ -1212,10 +1261,13 @@ function Update(noSched)
       else
         setTile("GTMP", "n/a", "CORE", 0, 0)
       end
+      if arc.clkCur ~= nil and arc.clkCur > (arc.peakClk or 0) then arc.peakClk = arc.clkCur end
       if arc.clkCur ~= nil and arc.clkCur > 0 then
-        local cm = arc.clkMax or CFG.GpuClkMax
-        if not cm or cm <= 0 then cm = CFG.GpuClkMax end
-        if not cm or cm <= 0 then cm = 1 end
+        -- A380 may boost above device-properties frequency: keep MAX at least the observed peak.
+        local cm = arc.clkMax or 0
+        if cm <= 0 then cm = CFG.GpuClkMax or 0 end
+        if (arc.peakClk or 0) > cm then cm = arc.peakClk end
+        if cm <= 0 then cm = 1 end
         local pc = clamp(arc.clkCur / cm * 100, 0, 100)
         setTile("GCLK", f0(arc.clkCur) .. "M", "MAX " .. f0(cm) .. "M", pc, zoneCalm(pc),
           pc, T_CALM, HYST_CALM)

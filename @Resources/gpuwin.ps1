@@ -27,10 +27,14 @@ if ($null -eq $samples) {
 }
 $byEngine = @{}
 foreach ($x in $samples) {
-    if ($x.InstanceName -match 'engtype_(.+)$') {
+    # Group per adapter+engine type (luid_..._phys_N) so a hybrid iGPU + Arc A380 does not sum
+    # utilization of different adapters; fall back to engine type only if the name pattern differs.
+    if ($x.InstanceName -match '(luid_[^_]+_[^_]+_phys_\d+).*engtype_(.+)$') {
+        $k = $Matches[1] + '|' + $Matches[2]
+    } elseif ($x.InstanceName -match 'engtype_(.+)$') {
         $k = $Matches[1]
-        $byEngine[$k] = [double]$byEngine[$k] + [double]$x.CookedValue
-    }
+    } else { continue }
+    $byEngine[$k] = [double]$byEngine[$k] + [double]$x.CookedValue
 }
 if ($byEngine.Count -gt 0) {
     $max = [double]($byEngine.Values | Measure-Object -Maximum).Maximum

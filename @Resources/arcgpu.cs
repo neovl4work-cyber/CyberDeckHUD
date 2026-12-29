@@ -2,9 +2,11 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32;
 
 // CyberDeck HUD helper: reads Intel Arc telemetry via IGCL (ControlLib.dll)
-// Output: temp|clkCur|clkMax|pwr|pwrLimit|fanPct|fanRpm  (empty field if unsupported)
+// Output: temp|clkCur|clkMax|pwr|pwrLimit|fanPct|fanRpm|vramMB|name  (empty field if unsupported)
+// VRAM total and adapter name are read from the display-adapter registry key (e.g. Intel Arc A380 = 6144 MB).
 static class ArcGpu {
     const string DLL = "ControlLib.dll";
     const int CTL_FAN_COUNT = 5, CTL_MAX_DEVICE_NAME_LEN = 100, CTL_MAX_RESERVED_SIZE = 108;
@@ -59,6 +61,50 @@ static class ArcGpu {
         if (double.IsNaN(v) || double.IsInfinity(v)) return "";
         return v.ToString(fmt, CultureInfo.InvariantCulture);
     }
+
+    // Pick the Arc adapter (e.g. "Intel(R) Arc(TM) A380 Graphics") and its dedicated VRAM size.
+    static void FindRegistryAdapter(string hint, out string desc, out long vramBytes) {
+        desc = ""; vramBytes = 0;
+        try {
+            string basePath = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+            using (RegistryKey baseKey = Registry.LocalMachine.OpenSubKey(basePath)) {
+                if (baseKey == null) return;
+                int best = int.MinValue;
+                foreach (string sub in baseKey.GetSubKeyNames()) {
+                    if (sub.Length != 4) continue;
+                    bool digits = true;
+                    for (int i = 0; i < sub.Length; i++) { char ch = sub[i]; if (ch < '0' || ch > '9') { digits = false; break; } }
+                    if (!digits) continue;
+                    using (RegistryKey k = baseKey.OpenSubKey(sub)) {
+                        if (k == null) continue;
+                        string d = "";
+                        try { d = (k.GetValue("DriverDesc") as string) ?? ""; } catch {}
+                        long v = 0;
+                        try {
+                            object o = k.GetValue("HardwareInformation.qwMemorySize");
+                            if (o is long) v = (long)o;
+                            else if (o is int) v = (uint)(int)o;
+                            else if (o is byte[]) { byte[] bb = (byte[])o; if (bb.Length >= 8) v = BitConverter.ToInt64(bb, 0); }
+                        } catch {}
+                        string dl = d.ToLowerInvariant();
+                        int score = 0;
+                        if (dl.IndexOf("arc") >= 0) score += 100;
+                        if (dl.IndexOf("intel") >= 0) score += 20;
+                        if (v > 0) score += 5;
+                        if (!string.IsNullOrEmpty(hint)) {
+                            string h = hint.ToLowerInvariant().Replace("(r)", "").Replace("(tm)", "");
+                            string dn = dl.Replace("(r)", "").Replace("(tm)", "");
+                            foreach (string tok in h.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)) {
+                                if (tok.Length >= 3 && dn.IndexOf(tok) >= 0) score += 8;
+                            }
+                        }
+                        if (score > best) { best = score; desc = d; vramBytes = v; }
+                    }
+                }
+            }
+        } catch {}
+    }
+
     static int Main() {
         try {
             var init = new ctl_init_args_t { Size=(uint)Marshal.SizeOf(typeof(ctl_init_args_t)), Version=0, AppVersion=0x10001, flags=1, ApplicationUID=new byte[16] };
@@ -71,13 +117,33 @@ static class ArcGpu {
                 if (ctlEnumerateDevices(api, ref n, devs) != 0) return 2;
                 IntPtr dev = IntPtr.Zero;
                 uint clkMax = 0;
+                string devName = "";
+                int bestScore = -1;
                 for (int i = 0; i < n; i++) {
                     var p = new ctl_device_adapter_properties_t { Size=(uint)Marshal.SizeOf(typeof(ctl_device_adapter_properties_t)), Version=2, reserved=new byte[CTL_MAX_RESERVED_SIZE] };
-                    if (ctlGetDeviceProperties(devs[i], ref p) == 0 && p.device_type == 1 && p.pci_vendor_id == 0x8086) {
-                        dev = devs[i]; clkMax = p.Frequency; break;
+                    bool ok = ctlGetDeviceProperties(devs[i], ref p) == 0;
+                    string nm = (ok && p.name != null) ? p.name.Trim() : "";
+                    int score = 1;
+                    if (ok) {
+                        string nl = nm.ToLowerInvariant();
+                        if (nl.IndexOf("arc") >= 0) score += 6;
+                        if (p.device_type == 1) score += 2;
+                        if (p.pci_vendor_id == 0x8086) score += 1;
+                    }
+                    if (score > bestScore) {
+                        bestScore = score; dev = devs[i];
+                        clkMax = ok ? p.Frequency : 0;
+                        devName = nm;
                     }
                 }
+                if (dev == IntPtr.Zero) { dev = devs[0]; clkMax = 0; }
                 if (dev == IntPtr.Zero) return 3;
+
+                string regName = "";
+                long vramBytes = 0;
+                FindRegistryAdapter(devName, out regName, out vramBytes);
+                string name = !string.IsNullOrEmpty(regName) ? regName : devName;
+                name = name.Replace("|", " ");
 
                 var t1 = NewTel();
                 if (ctlPowerTelemetryGet(dev, ref t1) != 0) return 4;
@@ -86,13 +152,20 @@ static class ArcGpu {
                 if (double.IsNaN(e1)) e1 = Val(t1.gpuEnergyCounter);
                 double temp = Val(t1.gpuCurrentTemperature);
                 double clk = Val(t1.gpuCurrentClockFrequency);
-                double fanVal = Val(t1.fanSpeed[0]);
-                uint fanUnits = t1.fanSpeed[0].units;
+
                 double fanPct = double.NaN, fanRpm = double.NaN;
-                if (!double.IsNaN(fanVal)) {
-                    if (fanUnits == 11) fanPct = fanVal;
-                    else if (fanUnits == 9) fanRpm = fanVal;
+                for (int i = 0; i < t1.fanSpeed.Length; i++) {
+                    var fs = t1.fanSpeed[i];
+                    if (fs.bSupported == 0) continue;
+                    double fv = Val(fs);
+                    if (double.IsNaN(fv)) continue;
+                    if (fs.units == 11 && double.IsNaN(fanPct)) fanPct = fv;
+                    else if (fs.units == 9 && double.IsNaN(fanRpm)) fanRpm = fv;
                 }
+
+                double plimW = double.NaN;
+                double mw;
+                if (ctlOverclockPowerLimitGet(dev, out mw) == 0 && mw > 0) plimW = mw / 1000.0;
 
                 // Power from energy counter: sample over 350 ms
                 double pwr = double.NaN;
@@ -104,31 +177,40 @@ static class ArcGpu {
                         double e2 = Val(t2.totalCardEnergyCounter);
                         if (double.IsNaN(e2)) e2 = Val(t2.gpuEnergyCounter);
                         double dt = time2 - time1, de = e2 - e1;
-                        if (!double.IsNaN(dt) && !double.IsNaN(de) && dt > 0 && de >= 0) pwr = de / dt;
+                        if (!double.IsNaN(dt) && !double.IsNaN(de) && dt > 0 && de >= 0) {
+                            double w = de / dt;
+                            if (w >= 0 && w <= 2000) pwr = w;
+                        }
                     }
                 }
+                // Fallback for cards where energy counters are unavailable (e.g. some Arc A380 states)
+                if (double.IsNaN(pwr)) {
+                    double pct = Val(t1.gpuPowerPercent);
+                    if (!double.IsNaN(pct) && pct >= 0 && pct <= 100 && !double.IsNaN(plimW)) pwr = plimW * pct / 100.0;
+                }
 
-                // Fan fallback via legacy fan API (RPM; convert to % only if maxRPM is reported)
-                if (double.IsNaN(fanPct)) {
+                // Fan fallback via legacy fan API (RPM; convert to % when maxRPM is reported)
+                if (double.IsNaN(fanPct) || double.IsNaN(fanRpm)) {
                     uint fn = 0;
                     if (ctlEnumFans(dev, ref fn, null) == 0 && fn > 0 && fn < 16) {
                         var fans = new IntPtr[fn];
                         if (ctlEnumFans(dev, ref fn, fans) == 0) {
-                            int sp = -1;
-                            if (ctlFanGetState(fans[0], 1, out sp) == 0 && sp >= 0 && sp <= 100) fanPct = sp;
-                            if (ctlFanGetState(fans[0], 0, out sp) == 0 && sp >= 0) {
-                                if (double.IsNaN(fanRpm)) fanRpm = sp;
-                                var fp = new ctl_fan_properties_t { Size=(uint)Marshal.SizeOf(typeof(ctl_fan_properties_t)), Version=0 };
-                                if (ctlFanGetProperties(fans[0], ref fp) == 0 && fp.maxRPM > 0) fanPct = 100.0 * sp / fp.maxRPM;
+                            for (int fi = 0; fi < fn; fi++) {
+                                int sp = -1;
+                                if (double.IsNaN(fanPct) && ctlFanGetState(fans[fi], 1, out sp) == 0 && sp >= 0 && sp <= 100) fanPct = sp;
+                                sp = -1;
+                                if (ctlFanGetState(fans[fi], 0, out sp) == 0 && sp >= 0) {
+                                    if (double.IsNaN(fanRpm)) fanRpm = sp;
+                                    var fp = new ctl_fan_properties_t { Size=(uint)Marshal.SizeOf(typeof(ctl_fan_properties_t)), Version=0 };
+                                    if (double.IsNaN(fanPct) && ctlFanGetProperties(fans[fi], ref fp) == 0 && fp.maxRPM > 0) fanPct = 100.0 * sp / fp.maxRPM;
+                                }
+                                if (!double.IsNaN(fanPct) || !double.IsNaN(fanRpm)) break;
                             }
                         }
                     }
                 }
 
-                double plimW = double.NaN;
-                double mw;
-                if (ctlOverclockPowerLimitGet(dev, out mw) == 0 && mw > 0) plimW = mw / 1000.0;
-
+                long vramMB = vramBytes > 0 ? vramBytes / (1024L * 1024L) : 0;
                 Console.WriteLine(
                     F(temp, "0.#") + "|" +
                     F(clk, "0") + "|" +
@@ -136,10 +218,11 @@ static class ArcGpu {
                     F(pwr, "0.0") + "|" +
                     F(plimW, "0.#") + "|" +
                     F(fanPct, "0") + "|" +
-                    F(fanRpm, "0"));
+                    F(fanRpm, "0") + "|" +
+                    (vramMB > 0 ? vramMB.ToString(CultureInfo.InvariantCulture) : "") + "|" +
+                    name);
                 return 0;
             } finally { try { ctlClose(api); } catch {} }
         } catch { return 9; }
     }
 }
-
